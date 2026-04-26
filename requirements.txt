@@ -1,0 +1,9 @@
+alpaca-py>=2.0.0
+pandas
+numpy
+pandas-ta
+vectorbt
+yfinance
+rich
+python-dotenv
+requests

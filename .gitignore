@@ -1,13 +1,31 @@
 __pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-.venv/
+*.py[cod]
+*.so
 venv/
+env/
+ENV/
+.vscode/
+.idea/
+*.swp
 *.log
-*.csv
+.DS_Store
+
+# Secrets and credentials
+config/alpaca.json
+config/openrouter.json
+config/recovery_code.txt
+*.env
+secrets.json
+
+# Data, results, and runtime state
 data/
-models/
-.env
-*.db
-*.sqlite
+logs/
+results/
+experiments/*.db
+research_instructions/
+strategies/variants/
+
+# Python build
+*.egg-info/
+dist/
+build/

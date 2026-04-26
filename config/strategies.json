@@ -1,0 +1,23 @@
+{
+  "segments": [
+    {
+      "name": "Growth",
+      "allocation_percent": 60,
+      "strategy": "momentum",
+      "description": "Momentum + ladder buying on volatile growth stocks/ETFs. Higher risk, higher reward."
+    },
+    {
+      "name": "Stable",
+      "allocation_percent": 40,
+      "strategy": "mean_reversion",
+      "description": "Ping-pong (mean reversion) with tight stop-loss on stable large-cap or dividend stocks."
+    }
+  ],
+  "global_rules": {
+    "max_daily_trades": 3,
+    "min_holding_days": 2,
+    "max_position_size_percent": 25,
+    "portfolio_rebalance_frequency_days": 7,
+    "avoid_pdt_mode": true
+  }
+}

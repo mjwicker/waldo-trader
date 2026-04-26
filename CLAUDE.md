@@ -1,7 +1,15 @@
 # Waldo Trader — Project Context
 
-Paper trading sandbox using AI to analyze market data, summarize strategy performance,
-and iterate on trading logic. The goal is AI-assisted strategy research — not prediction.
+Multi-agent AI trading research sandbox. Automated research pipeline that proposes,
+tests, and iterates on algorithmic trading strategies in paper mode. No prediction —
+the AI reads trade results and proposes strategy adjustments for the next run.
+
+## Code Location
+
+Existing code lives at:
+`/home/michaelwicker/Documents/Waldo/WaldoInc/Research/ai-trading-sandbox/`
+
+This WaldoTrader/ directory is the formal project home. Code migration TBD.
 
 ## Planning and Roadmap
 See `~/Documents/Waldo/Wiki/projects/waldo-trader/roadmap.md` for roadmap and sprint state.
@@ -9,16 +17,23 @@ The Wiki is the source of truth for all planning — this file is identity + con
 
 ## What It Is
 
-A local-first algorithmic trading research environment. The AI layer summarizes and
-analyzes trade history, flags strategy weaknesses, and suggests iterations — it does not
-attempt to predict markets. All trading is paper (simulated) unless explicitly configured
-otherwise.
+A local-first algorithmic trading research environment with a 5-level multi-agent
+research loop:
+1. **State Reader** — reads Alpaca account data (balance, positions, P&L)
+2. **Financial Research Agents** (Perplexity/Sonar) — analyze state, write strategy instructions
+3. **Coding Agent** — reads instructions, implements strategy variants
+4. **Experiment Runner** — A/B backtests all variants in parallel, scores with Sharpe/drawdown/profit factor
+5. **Research Director** — promotes winners to Champion status, logs decisions
 
-## Architecture (TBD)
-- Data feed: TBD (broker API, yfinance, or similar)
-- Strategy engine: TBD (backtesting framework — Backtrader, VectorBT, or custom)
-- AI analysis layer: local LLM via llama.cpp (consistent with WaldoAI backend)
-- Interface: TBD (CLI first, Gradio or web later)
+## Architecture
+
+- **Broker**: Alpaca paper trading API (credentials in `config/alpaca.json`)
+- **Data**: Market CSV data + Alpaca live feed
+- **Strategies**: `strategies/base.py`, `momentum.py`, `mean_reversion.py` + variants
+- **Backtesting**: VectorBT + pandas-ta
+- **AI analysis**: Perplexity/Sonar (financial research agents)
+- **AI coding**: `coding_agent.py` — implements code from instruction files
+- **Scheduling**: cron → `scheduled_research.py`
 
 ## Commit Convention
 - Format: `vX.Y.Z - Short description`
