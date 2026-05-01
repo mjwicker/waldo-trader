@@ -4,13 +4,6 @@ Multi-agent AI trading research sandbox. Automated research pipeline that propos
 tests, and iterates on algorithmic trading strategies in paper mode. No prediction —
 the AI reads trade results and proposes strategy adjustments for the next run.
 
-## Code Location
-
-Existing code lives at:
-`/home/michaelwicker/Documents/Waldo/WaldoInc/Research/ai-trading-sandbox/`
-
-This WaldoTrader/ directory is the formal project home. Code migration TBD.
-
 ## Planning and Roadmap
 See `~/Documents/Waldo/Wiki/projects/waldo-trader/roadmap.md` for roadmap and sprint state.
 The Wiki is the source of truth for all planning — this file is identity + conventions only.
