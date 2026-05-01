@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""
+Backtesting Engine for WaldoTrader
+
+Simulates a portfolio using historical price data and a strategy.
+Supports dry_run=True (static data) and dry_run=False (Alpaca paper API).
+"""
+
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Any
+from dataclasses import dataclass, field
+from collections import defaultdict
+import numpy as np
+import pandas as pd
+import pandas_ta as ta
+import argparse
+import json
+
+from strategies.base import BaseStrategy, TradeSignal
+from alpaca_client import AlpacaPaperClient
+
+
+@dataclass
+class Trade:
+    """Record of a completed trade (entry or exit)."""
+    symbol: str
+    action: str  # "buy" or "sell"
+    quantity: float
+    price: float
+    timestamp: datetime
+    pnl: float = 0.0  # Realized P&L for sells
+    reason: str = ""
+
+
+@dataclass
+class Position:
+    """Tracks an open position."""
+    symbol: str
+    quantity: float
+    entry_price: float
+    entry_time: datetime
+
+
+@dataclass
+class BacktestMetrics:
+    """Performance metrics from backtest."""
+    total_return: float = 0.0
+    sharpe_ratio: float = 0.0
+    max_drawdown: float = 0.0
+    win_rate: float = 0.0
+    profit_factor: float = 0.0
+    avg_trade_duration: float = 0.0  # in seconds
+    total_trades: int = 0
+    winning_trades: int = 0
+    losing_trades: int = 0
+    initial_capital: float = 0.0
+    final_capital: float = 0.0
+
+    def to_dict(self) -> Dict:
+        return {
+            "total_return": self.total_return,
+            "sharpe_ratio": self.sharpe_ratio,
+            "max_drawdown": self.max_drawdown,
+            "win_rate": self.win_rate,
+            "profit_factor": self.profit_factor,
+            "avg_trade_duration_seconds": self.avg_trade_duration,
+            "total_trades": self.total_trades,
+            "winning_trades": self.winning_trades,
+            "losing_trades": self.losing_trades,
+            "initial_capital": self.initial_capital,
+            "final_capital": self.final_capital,
+        }
+
+
+class Backtester:
+    """
+    Core backtesting engine.
+    
+    Takes a strategy instance and historical price data to simulate
+    a portfolio and compute performance metrics.
+    """
+
+    def __init__(
+        self,
+        strategy: BaseStrategy,
+        dry_run: bool = True,
+        initial_capital: float = 10000.0,
+        config_path: str = "config/alpaca.json"
+    ):
+        """
+        Initialize the backtester.
+        
+        Args:
+            strategy: Strategy instance (e.g., MeanReversionStrategy)
+            dry_run: If True, use static historical_data dict.
+                    If False, fetch live data from Alpaca paper API.
+            initial_capital: Starting portfolio value.
+            config_path: Path to Alpaca config file (for dry_run=False).
+        """
+        self.strategy = strategy
+        self.dry_run = dry_run
+        self.initial_capital = initial_capital
+        self.config_path = config_path
+        self.alpaca_client: Optional[AlpacaPaperClient] = None
+
+        # Internal state
+        self.current_capital = initial_capital
+        self.positions: Dict[str, Position] = {}  # symbol -> Position
+        self.trades: List[Trade] = []
+        self.equity_curve: List[float] = [initial_capital]
+        self.timestamps: List[datetime] = []
+
+        # Track trade stats for metrics
+        self.trade_pnls: List[float] = []
+        self.trade_durations: List[float] = []
+        self.entry_times: Dict[str, datetime] = {}
+
+        if not dry_run:
+            self.alpaca_client = AlpacaPaperClient(config_path)
+
+    def _fetch_historical_from_alpaca(
+        self,
+        symbols: List[str],
+        start_date: datetime,
+        end_date: datetime,
+        timeframe: str = "1Day"
+    ) -> Dict[str, Dict]:
+        """
+        Fetch historical price data from Alpaca paper API.
+        
+        Args:
+            symbols: List of stock symbols.
+            start_date: Start of date range.
+            end_date: End of date range.
+            timeframe: Bar timeframe (e.g., "1Day", "1Hour").
+        
+        Returns:
+            Dict {symbol: {prices: [], volumes: [], timestamps: []}}
+        """
+        if not self.alpaca_client or not self.alpaca_client.client:
+            raise RuntimeError("Alpaca client not connected. Cannot fetch live data.")
+
+        from alpaca.data.requests import CryptoBarRequest, StockBarRequest
+        from alpaca.data.historical import CryptoDataClient, StockDataClient
+        from alpaca.trading.requests import GetBarsARRequest
+        from datetime import datetime, timedelta
+
+        result = {}
+
+        # Create data client
+        paper = self.alpaca_client.config.get("paper", {})
+        key = paper.get("api_key")
+        secret = paper.get("api_secret")
+
+        try:
+            stock_client = StockDataClient(api_key=key, secret_key=secret)
+
+            # Fetch stock bars
+            request_params = GetBarsARRequest(
+                symbol_or_symbols=symbols,
+                timeframe=timeframe,
+                start=start_date.isoformat(),
+                end=end_date.isoformat(),
+                limit=1000
+            )
+            bars = stock_client.get_stock_bars(request_params)
+
+            # Organize by symbol
+            for bar in bars:
+                symbol = bar.symbol
+                if symbol not in result:
+                    result[symbol] = {"prices": [], "volumes": [], "timestamps": []}
+                result[symbol]["prices"].append(float(bar.close))
+                result[symbol]["volumes"].append(float(bar.volume))
+                result[symbol]["timestamps"].append(bar.timestamp)
+
+        except Exception as e:
+            print(f"Error fetching from Alpaca: {e}")
+            raise
+
+        return result
+
+    def _calculate_metrics(self) -> BacktestMetrics:
+        """Calculate performance metrics from the backtest run."""
+        metrics = BacktestMetrics()
+        metrics.initial_capital = self.initial_capital
+        metrics.final_capital = self.current_capital
+
+        # Total return
+        if self.initial_capital > 0:
+            metrics.total_return = (
+                (self.current_capital - self.initial_capital) / self.initial_capital
+            ) * 100  # as percentage
+
+        # Calculate equity returns for Sharpe and drawdown
+        if len(self.equity_curve) > 1:
+            equity_series = np.array(self.equity_curve)
+            returns = np.diff(equity_series) / equity_series[:-1]
+            returns = returns[~np.isnan(returns)]  # Remove NaN values
+
+            if len(returns) > 0:
+                # Annualized Sharpe Ratio (assuming 252 trading days)
+                mean_return = np.mean(returns)
+                std_return = np.std(returns)
+                if std_return > 0:
+                    metrics.sharpe_ratio = (mean_return / std_return) * np.sqrt(252)
+
+                # Max Drawdown
+                cumulative = equity_series / equity_series[0]
+                running_max = np.maximum.accumulate(cumulative)
+                drawdowns = (cumulative - running_max) / running_max
+                metrics.max_drawdown = abs(np.min(drawdowns)) * 100  # as percentage
+
+        # Win rate and profit factor
+        if self.trade_pnls:
+            winning_pnls = [pnl for pnl in self.trade_pnls if pnl > 0]
+            losing_pnls = [pnl for pnl in self.trade_pnls if pnl <= 0]
+
+            metrics.winning_trades = len(winning_pnls)
+            metrics.losing_trades = len(losing_pnls)
+            metrics.total_trades = len(self.trade_pnls)
+
+            if metrics.total_trades > 0:
+                metrics.win_rate = (metrics.winning_trades / metrics.total_trades) * 100
+
+            total_wins = sum(winning_pnls) if winning_pnls else 0
+            total_losses = abs(sum(losing_pnls)) if losing_pnls else 0
+
+            if total_losses > 0:
+                metrics.profit_factor = total_wins / total_losses
+            elif total_wins > 0:
+                metrics.profit_factor = float('inf')
+
+        # Average trade duration
+        if self.trade_durations:
+            metrics.avg_trade_duration = np.mean(self.trade_durations)
+
+        return metrics
+
+    def _process_signal(self, signal: TradeSignal, current_time: datetime):
+        """Process a trade signal and update portfolio state."""
+        symbol = signal.symbol
+        price = signal.price
+        quantity = signal.quantity
+
+        if signal.action == "buy":
+            # Calculate position size based on available capital
+            if quantity <= 0:
+                # Auto-calculate quantity based on capital allocation
+                allocation = self.current_capital * 0.1  # 10% of capital per trade
+                quantity = allocation / price if price > 0 else 0
+
+            cost = quantity * price
+            if cost <= self.current_capital:
+                # Record entry
+                if symbol in self.positions:
+                    # Add to existing position (average in)
+                    existing = self.positions[symbol]
+                    total_qty = existing.quantity + quantity
+                    avg_price = (
+                        (existing.quantity * existing.entry_price + quantity * price)
+                        / total_qty
+                    )
+                    existing.quantity = total_qty
+                    existing.entry_price = avg_price
+                else:
+                    self.positions[symbol] = Position(
+                        symbol=symbol,
+                        quantity=quantity,
+                        entry_price=price,
+                        entry_time=current_time
+                    )
+                    self.entry_times[symbol] = current_time
+
+                self.current_capital -= cost
+
+                self.trades.append(Trade(
+                    symbol=symbol,
+                    action="buy",
+                    quantity=quantity,
+                    price=price,
+                    timestamp=current_time,
+                    reason=signal.reason
+                ))
+
+        elif signal.action == "sell":
+            if symbol in self.positions:
+                position = self.positions[symbol]
+                sell_qty = min(quantity, position.quantity) if quantity > 0 else position.quantity
+
+                if sell_qty > 0:
+                    proceeds = sell_qty * price
+                    cost_basis = sell_qty * position.entry_price
+                    pnl = proceeds - cost_basis
+
+                    # Update capital
+                    self.current_capital += proceeds
+
+                    # Record trade
+                    self.trades.append(Trade(
+                        symbol=symbol,
+                        action="sell",
+                        quantity=sell_qty,
+                        price=price,
+                        timestamp=current_time,
+                        pnl=pnl,
+                        reason=signal.reason
+                    ))
+
+                    # Track P&L and duration
+                    self.trade_pnls.append(pnl)
+                    if symbol in self.entry_times:
+                        duration = (current_time - self.entry_times[symbol]).total_seconds()
+                        self.trade_durations.append(duration)
+
+                    # Update or close position
+                    position.quantity -= sell_qty
+                    if position.quantity <= 0:
+                        del self.positions[symbol]
+                        del self.entry_times[symbol]
+
+    def _update_equity(self, current_time: datetime):
+        """Update equity curve with current portfolio value."""
+        # Calculate unrealized P&L
+        unrealized_pl = 0.0
+        for symbol, position in self.positions.items():
+            # For backtesting, we use the last known price
+            # This is handled in the run loop
+            pass
+
+        equity = self.current_capital
+        self.equity_curve.append(equity)
+        self.timestamps.append(current_time)
+
+    def run(self, historical_data: Dict[str, Dict]) -> Dict[str, Any]:
+        """
+        Run the backtest.
+        
+        Args:
+            historical_data: Dict of {symbol: {prices: [], volumes: [], timestamps: []}}
+        
+        Returns:
+            Dict with 'metrics' (BacktestMetrics.to_dict()) and 'trades' (list of Trade dicts)
+        """
+        if not historical_data:
+            return {
+                "metrics": BacktestMetrics().to_dict(),
+                "trades": [],
+                "error": "No historical data provided"
+            }
+
+        # For dry_run=False, fetch data from Alpaca if not provided
+        if not self.dry_run and not historical_data:
+            raise RuntimeError(
+                "Live mode requires Alpaca API access. "
+                "Provide historical_data or check API connectivity."
+            )
+
+        # Reset state for fresh run
+        self.current_capital = self.initial_capital
+        self.positions = {}
+        self.trades = []
+        self.equity_curve = [self.initial_capital]
+        self.timestamps = []
+        self.trade_pnls = []
+        self.trade_durations = []
+        self.entry_times = {}
+        self.strategy.current_positions = {}
+
+        # Get all timestamps from data (assuming aligned data)
+        all_timestamps = []
+        for symbol, data in historical_data.items():
+            if "timestamps" in data and data["timestamps"]:
+                all_timestamps.extend(data["timestamps"])
+        all_timestamps = sorted(set(all_timestamps))
+
+        if not all_timestamps:
+            # Use current time for each bar
+            all_timestamps = [
+                datetime.now() + timedelta(days=i)
+                for i in range(
+                    max(len(d.get("prices", [])) for d in historical_data.values())
+                )
+            ]
+
+        # Create a dict of current prices for the strategy
+        current_prices = {symbol: data["prices"][-1] if data.get("prices") else 0
+                          for symbol, data in historical_data.items()}
+
+        # Iterate through time bars
+        for i, timestamp in enumerate(all_timestamps):
+            # Build market data for this timestep
+            market_data = {}
+            for symbol, data in historical_data.items():
+                prices = data.get("prices", [])
+                volumes = data.get("volumes", [])
+
+                if i < len(prices):
+                    # Historical data up to current point
+                    market_data[symbol] = {
+                        "prices": prices[:i+1],
+                        "volumes": volumes[:i+1] if volumes else [],
+                        "entry_price": (
+                            data.get("entry_price") or
+                            (prices[0] if prices else 0)
+                        )
+                    }
+
+                    # Add current position info if we have a position
+                    if symbol in self.positions:
+                        market_data[symbol]["entry_price"] = self.positions[symbol].entry_price
+
+            # Get signals from strategy
+            signals = self.strategy.generate_signals(market_data)
+
+            # Process signals
+            for signal in signals:
+                self._process_signal(signal, timestamp)
+
+            # Update equity with current prices
+            unrealized_pl = 0.0
+            for symbol, position in self.positions.items():
+                if symbol in current_prices:
+                    current_price = current_prices[symbol]
+                    unrealized_pl += position.quantity * (current_price - position.entry_price)
+
+            equity = self.current_capital + unrealized_pl
+            self.equity_curve.append(equity)
+            self.timestamps.append(timestamp)
+
+        # Calculate final metrics
+        metrics = self._calculate_metrics()
+
+        # Convert trades to dicts
+        trades_dict = [
+            {
+                "symbol": t.symbol,
+                "action": t.action,
+                "quantity": t.quantity,
+                "price": t.price,
+                "timestamp": t.timestamp.isoformat(),
+                "pnl": t.pnl,
+                "reason": t.reason
+            }
+            for t in self.trades
+        ]
+
+        return {
+            "metrics": metrics.to_dict(),
+            "trades": trades_dict,
+            "equity_curve": self.equity_curve,
+            "timestamps": [t.isoformat() for t in self.timestamps]
+        }
+
+    def run_live(
+        self,
+        symbols: List[str],
+        start_date: datetime,
+        end_date: datetime,
+        timeframe: str = "1Day"
+    ) -> Dict[str, Any]:
+        """
+        Run backtest by fetching live data from Alpaca (dry_run=False).
+        
+        Args:
+            symbols: List of stock symbols.
+            start_date: Start date for historical data.
+            end_date: End date for historical data.
+            timeframe: Bar timeframe (e.g., "1Day", "1Hour").
+        
+        Returns:
+            Dict with 'metrics' and 'trades'.
+        """
+        historical_data = self._fetch_historical_from_alpaca(
+            symbols, start_date, end_date, timeframe
+        )
+        return self.run(historical_data)
+
+
+def create_sample_data(
+    symbols: List[str] = None,
+    days: int = 100,
+    start_price: float = 100.0
+) -> Dict[str, Dict]:
+    """Create sample historical data for dry-run testing."""
+    if symbols is None:
+        symbols = ["AAPL", "MSFT", "GOOGL"]
+
+    np.random.seed(42)
+    data = {}
+
+    for symbol in symbols:
+        # Generate random walk prices
+        returns = np.random.normal(0.001, 0.02, days)
+        prices = [start_price]
+        for r in returns:
+            prices.append(prices[-1] * (1 + r))
+
+        volumes = np.random.uniform(1e6, 10e6, days).tolist()
+
+        data[symbol] = {
+            "prices": prices,
+            "volumes": volumes
+        }
+
+    return data
+
+
+def main():
+    """Command-line interface for backtester."""
+    parser = argparse.ArgumentParser(description="Run backtest on a strategy")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=True,
+        help="Use static sample data (default: True)"
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        default=False,
+        help="Fetch data from Alpaca paper API"
+    )
+    parser.add_argument(
+        "--symbols",
+        nargs="+",
+        default=["AAPL", "MSFT", "GOOGL"],
+        help="Stock symbols to backtest"
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=100,
+        help="Number of days of historical data"
+    )
+    parser.add_argument(
+        "--capital",
+        type=float,
+        default=10000.0,
+        help="Initial capital"
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default="config/alpaca.json",
+        help="Path to Alpaca config"
+    )
+
+    args = parser.parse_args()
+
+    # Create strategy
+    from strategies.mean_reversion import MeanReversionStrategy
+
+    config = {
+        "rsi_period": 14,
+        "rsi_oversold": 30,
+        "rsi_overbought": 70,
+        "bb_length": 20,
+        "bb_std": 2.0,
+        "macd_fast": 12,
+        "macd_slow": 26,
+        "macd_signal": 9,
+        "stop_loss_percent": 5.0,
+        "take_profit_percent": 8.0
+    }
+
+    strategy = MeanReversionStrategy(config)
+
+    # Create backtester
+    backtester = Backtester(
+        strategy=strategy,
+        dry_run=args.dry_run and not args.live,
+        initial_capital=args.capital,
+        config_path=args.config
+    )
+
+    # Run backtest
+    if args.live and not args.dry_run:
+        from datetime import datetime, timedelta
+        end_date = datetime.now()
+        start_date = end_date - timedelta(days=args.days)
+        result = backtester.run_live(
+            symbols=args.symbols,
+            start_date=start_date,
+            end_date=end_date,
+            timeframe="1Day"
+        )
+    else:
+        historical_data = create_sample_data(
+            symbols=args.symbols,
+            days=args.days
+        )
+        result = backtester.run(historical_data)
+
+    # Print results
+    print("\n" + "="*60)
+    print("BACKTEST RESULTS")
+    print("="*60)
+
+    metrics = result["metrics"]
+    print(f"\n📊 Performance Metrics:")
+    print(f"   Initial Capital:    ${metrics['initial_capital']:,.2f}")
+    print(f"   Final Capital:      ${metrics['final_capital']:,.2f}")
+    print(f"   Total Return:       {metrics['total_return']:.2f}%")
+    print(f"   Sharpe Ratio:       {metrics['sharpe_ratio']:.2f}")
+    print(f"   Max Drawdown:       {metrics['max_drawdown']:.2f}%")
+    print(f"   Win Rate:           {metrics['win_rate']:.2f}%")
+    print(f"   Profit Factor:      {metrics['profit_factor']:.2f}")
+    print(f"   Avg Trade Duration: {metrics['avg_trade_duration_seconds']:.1f} seconds")
+
+    print(f"\n📈 Trade Statistics:")
+    print(f"   Total Trades:       {metrics['total_trades']}")
+    print(f"   Winning Trades:     {metrics['winning_trades']}")
+    print(f"   Losing Trades:      {metrics['losing_trades']}")
+
+    trades = result.get("trades", [])
+    print(f"\n📋 Executed Trades ({len(trades)}):")
+    for trade in trades[-10:]:  # Show last 10 trades
+        print(f"   {trade['timestamp'][:10]} | {trade['action'].upper():4} | "
+              f"{trade['symbol']:6} | Qty: {trade['quantity']:6.2f} | "
+              f"Price: ${trade['price']:.2f} | P&L: ${trade['pnl']:.2f}")
+
+    print("\n" + "="*60)
+
+    return result
+
+
+if __name__ == "__main__":
+    main()

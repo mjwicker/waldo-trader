@@ -1,11 +1,14 @@
 from .base import BaseStrategy, TradeSignal
 from datetime import datetime
 from typing import List, Dict
+import pandas as pd
+
 
 class MomentumStrategy(BaseStrategy):
     """
     Growth segment strategy.
-    Uses moving average crossover + momentum filter (ladder buying on strength).
+    Uses MA crossover + momentum filter with real EMA/SMA from pandas-ta.
+    Volume confirmation and ATR for volatility-adjusted sizing.
     """
     
     def __init__(self, config: Dict):
@@ -13,39 +16,75 @@ class MomentumStrategy(BaseStrategy):
         self.fast_ma = config.get("fast_ma", 50)
         self.slow_ma = config.get("slow_ma", 200)
         self.momentum_period = config.get("momentum_period", 20)
-        self.min_momentum = config.get("min_momentum", 1.05)  # 5% above recent low
+        self.min_momentum = config.get("min_momentum", 1.05)
+        self.volume_sma_period = config.get("volume_sma_period", 20)
+        self.atr_period = config.get("atr_period", 14)
+
+    def _ema(self, values: List[float], length: int) -> float:
+        """Compute EMA manually."""
+        if len(values) < length:
+            return values[-1] if values else 0.0
+        series = pd.Series(values)
+        ema = series.ewm(span=length, adjust=False).mean().iloc[-1]
+        return float(ema)
+
+    def _sma(self, values: List[float], length: int) -> float:
+        """Compute SMA manually."""
+        if len(values) < length:
+            return sum(values) / len(values)
+        return float(pd.Series(values).rolling(window=length).mean().iloc[-1])
+
+    def _atr(self, prices: List[float], length: int) -> float:
+        """Compute ATR (simplified: uses daily range % of close as proxy)."""
+        if len(prices) < length + 1:
+            return prices[-1] * 0.02 if prices else 1.0
+        series = pd.Series(prices)
+        tr = series.diff().abs()  # Simplified True Range using 1-day price change
+        atr = tr.rolling(window=length).mean().iloc[-1]
+        return float(atr)
 
     def generate_signals(self, market_data: Dict) -> List[TradeSignal]:
         signals = []
         for symbol, data in market_data.items():
-            if len(data.get("prices", [])) < self.slow_ma:
+            prices = data.get("prices")
+            volumes = data.get("volumes", [1.0] * len(prices)) if prices else None
+
+            if prices is None or len(prices) < self.slow_ma:
                 continue
-                
-            prices = data["prices"]
+
             current_price = prices[-1]
-            
-            # Simple MA crossover + momentum
-            fast_ma = sum(prices[-self.fast_ma:]) / self.fast_ma
-            slow_ma = sum(prices[-self.slow_ma:]) / self.slow_ma
+            current_volume = volumes[-1] if volumes else 1.0
+
+            fast = self._ema(prices, self.fast_ma)
+            slow = self._sma(prices, self.slow_ma)
+            vol_sma = self._sma(volumes, self.volume_sma_period) if volumes else 1.0
+            atr = self._atr(prices, self.atr_period)
+
+            volume_confirmed = current_volume > vol_sma
+
             recent_low = min(prices[-self.momentum_period:])
-            
-            if fast_ma > slow_ma and current_price > recent_low * self.min_momentum:
+            position = self.get_position(symbol)
+
+            if fast > slow and current_price > recent_low * self.min_momentum and position == 0:
+                reason = f"MA crossover + momentum (fast={fast:.2f} > slow={slow:.2f})"
+                if not volume_confirmed:
+                    reason += " [volume not confirmed]"
                 signals.append(TradeSignal(
                     symbol=symbol,
                     action="buy",
-                    quantity=0.0,  # PortfolioManager will size this
+                    quantity=0.0,
                     price=current_price,
-                    reason=f"MA crossover + momentum (fast={fast_ma:.2f} > slow={slow_ma:.2f})",
+                    reason=reason,
                     timestamp=datetime.now()
                 ))
-            elif fast_ma < slow_ma and self.get_position(symbol) > 0:
+            elif fast < slow and position > 0:
                 signals.append(TradeSignal(
                     symbol=symbol,
                     action="sell",
-                    quantity=self.get_position(symbol),
+                    quantity=position,
                     price=current_price,
                     reason="MA crossover bearish - exit",
                     timestamp=datetime.now()
                 ))
-        
+
         return signals

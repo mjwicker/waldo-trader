@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""
+research_loop.py — Autonomous Strategy Iteration Loop
+
+Inspired by Karpathy's nanochat autoresearch but for trading.
+Loads strategy parameter variants, runs backtests, compares to champion,
+and iteratively improves the strategy.
+
+Usage:
+    CLI:  python research_loop.py --strategy mean_reversion --runs 10
+    Module: from research_loop import ResearchLoop; loop.run()
+"""
+
+import argparse
+import hashlib
+import json
+import signal
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pandas as pd
+import numpy as np
+
+# Local imports
+from prepare import (
+    SIMULATED_CAPITAL, CHAMPION_ALLOCATION,
+    calculate_metrics, calculate_composite_score,
+    download_data, GROWTH_TICKERS, STABLE_TICKERS
+)
+
+# Constants
+VARIANTS_DIR = Path("strategies/variants")
+RESULTS_DIR = Path("results")
+TSV_DIR = Path("results")
+BACKTEST_TIMEOUT_SECONDS = 180  # 3 minutes per backtest run
+DEFAULT_STRATEGY = "mean_reversion"
+
+
+# ======================= REAL BACKTEST ENGINE =======================
+# Uses the actual Backtester from backtest.py with yfinance historical data.
+
+def _convert_yfinance_to_backtest_format(market_data_df: Dict) -> Dict[str, Dict]:
+    """
+    Convert yfinance DataFrame dict to Backtester format.
+    
+    yfinance returns: {symbol: DataFrame with columns [Open, High, Low, Close, Volume, Adj Close]}
+    Backtester expects: {symbol: {prices: [], volumes: [], timestamps: []}}
+    """
+    result = {}
+    for symbol, df in market_data_df.items():
+        if df is None or df.empty:
+            continue
+        timestamps = []
+        if isinstance(df.index, pd.DatetimeIndex):
+            timestamps = df.index.tolist()
+        elif 'Date' in df.columns:
+            timestamps = pd.to_datetime(df['Date']).tolist()
+        
+        close_col = 'Close' if 'Close' in df.columns else ('Adj Close' if 'Adj Close' in df.columns else df.columns[0])
+        closes = df[close_col].tolist() if close_col in df.columns else []
+        volumes = df['Volume'].tolist() if 'Volume' in df.columns else [1.0] * len(closes)
+        
+        result[symbol] = {
+            "prices": [float(c) for c in closes],
+            "volumes": [float(v) for v in volumes],
+            "timestamps": timestamps  # Keep as pd.Timestamp objects for Backtester
+        }
+    return result
+
+
+def _build_strategy_instance(variant_config: Dict):
+    """Build a strategy instance from variant config."""
+    strategy_name = variant_config.get("strategy", "mean_reversion")
+    changes = variant_config.get("changes", {})
+    
+    if strategy_name == "momentum" or "fast_ma" in changes or "slow_ma" in changes:
+        from strategies.momentum import MomentumStrategy
+        config = {
+            "fast_ma": changes.get("fast_ma", 50),
+            "slow_ma": changes.get("slow_ma", 200),
+            "momentum_period": changes.get("momentum_period", 20),
+            "min_momentum": changes.get("min_momentum", 1.05),
+            "volume_sma_period": changes.get("volume_sma_period", 20),
+            "atr_period": changes.get("atr_period", 14),
+        }
+        return MomentumStrategy(config)
+    else:
+        from strategies.mean_reversion import MeanReversionStrategy
+        config = {
+            "rsi_period": changes.get("rsi_period", 14),
+            "rsi_oversold": changes.get("rsi_oversold", 30),
+            "rsi_overbought": changes.get("rsi_overbought", 70),
+            "bb_length": changes.get("bb_length", 20),
+            "bb_std": changes.get("bb_std", 2.0),
+            "macd_fast": changes.get("macd_fast", 12),
+            "macd_slow": changes.get("macd_slow", 26),
+            "macd_signal": changes.get("macd_signal", 9),
+            "stop_loss_percent": changes.get("stop_loss_percent", 5.0),
+            "take_profit_percent": changes.get("take_profit_percent", 8.0),
+        }
+        return MeanReversionStrategy(config)
+
+
+def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> Dict[str, Any]:
+    """Run a real backtest using the Backtester class."""
+    try:
+        from backtest import Backtester
+        
+        hist_data = _convert_yfinance_to_backtest_format(market_data)
+        
+        if not hist_data:
+            return {
+                "run_id": run_id,
+                "strategy": variant_config.get("strategy", "unknown"),
+                "params_hash": _hash_params(variant_config.get("changes", {})),
+                "timestamp": datetime.now().isoformat(),
+                "status": "error",
+                "error": "No market data available"
+            }
+        
+        strategy = _build_strategy_instance(variant_config)
+        backtester = Backtester(strategy=strategy, dry_run=True, initial_capital=SIMULATED_CAPITAL)
+        result = backtester.run(hist_data)
+        
+        metrics = result.get("metrics", {})
+        trades = result.get("trades", [])
+        
+        win_trades = [t for t in trades if t.get("pnl", 0) > 0]
+        loss_trades = [t for t in trades if t.get("pnl", 0) <= 0]
+        total_wins = sum(t.get("pnl", 0) for t in win_trades)
+        total_losses = abs(sum(t.get("pnl", 0) for t in loss_trades))
+        profit_factor = total_wins / total_losses if total_losses > 0 else float('inf')
+        win_rate = len(win_trades) / len(trades) if trades else 0.0
+        
+        equity_curve = result.get("equity_curve", [SIMULATED_CAPITAL])
+        
+        return {
+            "run_id": run_id,
+            "strategy": variant_config.get("strategy", "unknown"),
+            "params_hash": _hash_params(variant_config.get("changes", {})),
+            "timestamp": datetime.now().isoformat(),
+            "capital": SIMULATED_CAPITAL,
+            "final_value": equity_curve[-1] if equity_curve else SIMULATED_CAPITAL,
+            "total_return": metrics.get("total_return", 0.0),
+            "sharpe": metrics.get("sharpe_ratio", 0.0),
+            "max_drawdown": metrics.get("max_drawdown", 0.0),
+            "profit_factor": profit_factor,
+            "win_rate": win_rate,
+            "num_trades": len(trades),
+            "avg_trade_duration": metrics.get("avg_trade_duration", 0.0),
+            "equity_curve": equity_curve,
+            "trades": trades,
+            "variant_config": variant_config,
+            "status": "completed"
+        }
+    except Exception as e:
+        import traceback
+        return {
+            "run_id": run_id,
+            "strategy": variant_config.get("strategy", "unknown"),
+            "params_hash": _hash_params(variant_config.get("changes", {})),
+            "timestamp": datetime.now().isoformat(),
+            "status": "error",
+            "error": str(e),
+            "traceback": traceback.format_exc()
+        }
+
+def _hash_params(params: Dict) -> str:
+    """Create a short hash of parameters for identification."""
+    param_str = json.dumps(params, sort_keys=True)
+    return hashlib.md5(param_str.encode()).hexdigest()[:8]
+
+
+# ======================= BACKTEST WRAPPER WITH TIMEOUT =======================
+
+def run_backtest_with_timeout(
+    variant_config: Dict,
+    market_data: Dict,
+    run_id: str,
+    timeout: int = BACKTEST_TIMEOUT_SECONDS
+) -> Tuple[Dict[str, Any], bool]:
+    """Run real backtest with a fixed time budget."""
+    from concurrent.futures import TimeoutError
+    
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_run_real_backtest, variant_config, market_data, run_id)
+        try:
+            result = future.result(timeout=timeout)
+            return result, True
+        except TimeoutError:
+            return {
+                "run_id": run_id,
+                "strategy": variant_config.get("strategy", "unknown"),
+                "params_hash": _hash_params(variant_config.get("changes", {})),
+                "timestamp": datetime.now().isoformat(),
+                "status": "timeout",
+                "error": f"Backtest exceeded {timeout}s timeout"
+            }, False
+
+
+# ======================= RESEARCH LOOP =======================
+
+class ResearchLoop:
+    """
+    Autonomous research loop for strategy iteration.
+    
+    Loads variants, runs backtests, compares to champion,
+    and logs results for human review.
+    """
+    
+    def __init__(
+        self,
+        strategy_name: str = DEFAULT_STRATEGY,
+        runs: int = 10,
+        champion_threshold: float = 0.0,
+        output_dir: Path = RESULTS_DIR
+    ):
+        self.strategy_name = strategy_name
+        self.runs = runs
+        self.champion_threshold = champion_threshold
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(exist_ok=True, parents=True)
+        
+        # State
+        self.champion_sharpe = self._load_champion_sharpe()
+        self.run_history: List[Dict] = []
+        self.market_data: Dict = {}
+        
+        # Timestamp for this research session
+        self.session_id = datetime.now().strftime("%Y%m%d")
+        
+    def _load_champion_sharpe(self) -> float:
+        """Load the current champion's Sharpe ratio."""
+        champion_file = self.output_dir / "current_champion.json"
+        if champion_file.exists():
+            try:
+                with open(champion_file) as f:
+                    data = json.load(f)
+                    return data.get("composite_score", 1.0)  # Default to 1.0 if no score
+            except Exception:
+                pass
+        return 1.0  # Default baseline
+    
+    def _load_variants(self) -> List[Dict]:
+        """Load all strategy variants for the specified strategy."""
+        variants = []
+        pattern = f"strategies/variants/*_{self.strategy_name}*.json"
+        
+        # Also try loading all variants and filter by strategy name
+        for variant_file in VARIANTS_DIR.glob("*.json"):
+            try:
+                with open(variant_file) as f:
+                    config = json.load(f)
+                    # Add strategy to config if not present
+                    if "strategy" not in config:
+                        # Infer from filename
+                        fname = variant_file.stem
+                        if "mean_reversion" in fname or "rsi" in fname or "parameter" in fname:
+                            config["strategy"] = "mean_reversion"
+                        elif "momentum" in fname or "ma" in fname:
+                            config["strategy"] = "momentum"
+                        else:
+                            config["strategy"] = self.strategy_name
+                    
+                    # Filter by strategy name if specified
+                    if self.strategy_name and config.get("strategy") != self.strategy_name:
+                        # Try matching on variant name
+                        if self.strategy_name not in variant_file.name:
+                            continue
+                    
+                    config["_source_file"] = str(variant_file)
+                    variants.append(config)
+            except Exception as e:
+                print(f"Warning: Could not load {variant_file}: {e}")
+        
+        # If no variants found, create some default ones for testing
+        if not variants:
+            print(f"No variants found for strategy '{self.strategy_name}', creating defaults")
+            variants = self._create_default_variants()
+        
+        return variants
+    
+    def _create_default_variants(self) -> List[Dict]:
+        """Create default variants for testing when no variant files exist."""
+        base_params = {
+            "rsi_period": 14,
+            "rsi_oversold": 30,
+            "rsi_overbought": 70,
+            "stop_loss_percent": 5.0,
+            "take_profit_percent": 8.0
+        }
+        
+        variants = []
+        for i in range(self.runs):
+            variant = {
+                "name": f"variant_{i+1}",
+                "strategy": self.strategy_name,
+                "changes": {
+                    "rsi_oversold": 25 + i,  # Vary RSI oversold
+                    "stop_loss": 4.0 + i * 0.5,  # Vary stop loss
+                },
+                "description": f"Auto-generated variant {i+1}"
+            }
+            variants.append(variant)
+        
+        return variants
+    
+    def _load_market_data(self) -> Dict:
+        """Load market data for backtesting."""
+        if not self.market_data:
+            print("Loading market data...")
+            self.market_data = {}
+            self.market_data.update(download_data(GROWTH_TICKERS))
+            self.market_data.update(download_data(STABLE_TICKERS))
+        return self.market_data
+    
+    def _save_json_result(self, result: Dict) -> Path:
+        """Save full result to JSON file."""
+        run_id = result["run_id"]
+        filename = f"backtest_{self.session_id}_{run_id}.json"
+        filepath = self.output_dir / filename
+        
+        # Convert any non-serializable objects
+        serializable_result = self._make_serializable(result)
+        
+        with open(filepath, 'w') as f:
+            json.dump(serializable_result, f, indent=2, default=str)
+        
+        return filepath
+    
+    def _save_tsv_result(self, results: List[Dict]) -> Path:
+        """Append results to TSV file."""
+        filename = f"backtest_{self.session_id}.tsv"
+        filepath = self.output_dir / filename
+        
+        # Define columns
+        columns = [
+            "run_id", "strategy", "params_hash", "sharpe", "max_dd",
+            "win_rate", "profit_factor", "total_return", "status"
+        ]
+        
+        # Check if file exists to determine if we need header
+        file_exists = filepath.exists()
+        
+        with open(filepath, 'a') as f:
+            if not file_exists:
+                f.write("\t".join(columns) + "\n")
+            
+            for result in results:
+                row = [
+                    result.get("run_id", ""),
+                    result.get("strategy", ""),
+                    result.get("params_hash", ""),
+                    f"{result.get('sharpe', 0):.4f}",
+                    f"{result.get('max_drawdown', 0):.4f}",
+                    f"{result.get('win_rate', 0):.4f}",
+                    f"{result.get('profit_factor', 0):.4f}",
+                    f"{result.get('total_return', 0):.4f}",
+                    result.get("status", "unknown")
+                ]
+                f.write("\t".join(row) + "\n")
+        
+        return filepath
+    
+    def _make_serializable(self, obj: Any) -> Any:
+        """Convert objects to JSON-serializable format."""
+        if isinstance(obj, pd.Series):
+            return obj.tolist()
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        elif isinstance(obj, np.integer):
+            return int(obj)
+        elif isinstance(obj, np.floating):
+            return float(obj)
+        elif isinstance(obj, dict):
+            return {k: self._make_serializable(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [self._make_serializable(i) for i in obj]
+        elif isinstance(obj, datetime):
+            return obj.isoformat()
+        else:
+            return obj
+    
+    def _determine_status(self, result: Dict) -> str:
+        """Determine if result should be kept or discarded based on Sharpe."""
+        if result.get("status") in ["timeout", "crash", "error"]:
+            return "crash"
+        
+        sharpe = result.get("sharpe", 0)
+        
+        # Keep if beats champion threshold
+        if sharpe > self.champion_sharpe * (1 + self.champion_threshold):
+            return "keep"
+        elif sharpe > self.champion_sharpe:
+            return "keep"  # Still keep if it's competitive
+        else:
+            return "discard"
+    
+    def _run_single_iteration(self, variant: Dict, iteration: int) -> Dict:
+        """Run a single backtest iteration."""
+        run_id = f"{variant.get('name', 'unknown')}_{iteration}_{uuid.uuid4().hex[:6]}"
+        
+        print(f"  → Running {run_id}...")
+        start_time = time.time()
+        
+        # Run backtest with timeout
+        result, completed = run_backtest_with_timeout(
+            variant,
+            self.market_data,
+            run_id,
+            timeout=BACKTEST_TIMEOUT_SECONDS
+        )
+        
+        elapsed = time.time() - start_time
+        
+        if completed:
+            result["status"] = self._determine_status(result)
+            result["elapsed_seconds"] = elapsed
+            print(f"    ✓ Completed in {elapsed:.1f}s | Sharpe: {result.get('sharpe', 0):.3f} | Status: {result['status']}")
+        else:
+            result["status"] = "crash"
+            result["elapsed_seconds"] = elapsed
+            print(f"    ✗ Timeout after {elapsed:.1f}s")
+        
+        return result
+    
+    def run(self) -> Dict[str, Any]:
+        """
+        Run the autonomous research loop.
+        
+        Returns:
+            Summary dict with all results and statistics
+        """
+        print(f"\n{'='*60}")
+        print(f"RESEARCH LOOP — Strategy: {self.strategy_name}")
+        print(f"Champion Sharpe: {self.champion_sharpe:.3f}")
+        print(f"Total Runs: {self.runs}")
+        print(f"{'='*60}\n")
+        
+        # Load variants
+        variants = self._load_variants()
+        print(f"Loaded {len(variants)} variants")
+        
+        # Load market data
+        self._load_market_data()
+        print(f"Loaded {len(self.market_data)} symbols of market data\n")
+        
+        # Track results
+        all_results = []
+        keep_count = 0
+        discard_count = 0
+        crash_count = 0
+        
+        # Run iterations
+        for i in range(self.runs):
+            print(f"\n--- Iteration {i+1}/{self.runs} ---")
+            
+            for variant in variants:
+                result = self._run_single_iteration(variant, i + 1)
+                all_results.append(result)
+                
+                # Update counts
+                if result["status"] == "keep":
+                    keep_count += 1
+                elif result["status"] == "discard":
+                    discard_count += 1
+                else:
+                    crash_count += 1
+                
+                # Save JSON result
+                json_path = self._save_json_result(result)
+                print(f"    Saved: {json_path.name}")
+        
+        # Save TSV summary
+        tsv_path = self._save_tsv_result(all_results)
+        print(f"\n{'='*60}")
+        print(f"Research loop complete!")
+        print(f"Results saved to: {tsv_path}")
+        print(f"Summary: {keep_count} keep, {discard_count} discard, {crash_count} crash")
+        
+        # Find best result
+        completed_results = [r for r in all_results if r["status"] != "crash"]
+        if completed_results:
+            best = max(completed_results, key=lambda r: r.get("sharpe", 0))
+            print(f"Best Sharpe: {best.get('sharpe', 0):.4f} (run_id: {best.get('run_id')})")
+            
+            # Update champion if best is better
+            if best.get("sharpe", 0) > self.champion_sharpe:
+                print(f"🎉 New champion! Sharpe {best.get('sharpe', 0):.4f} > {self.champion_sharpe:.4f}")
+                self._update_champion(best)
+        
+        # Return summary
+        return {
+            "session_id": self.session_id,
+            "strategy": self.strategy_name,
+            "total_runs": self.runs,
+            "variants_tested": len(variants),
+            "all_results": all_results,
+            "keep_count": keep_count,
+            "discard_count": discard_count,
+            "crash_count": crash_count,
+            "champion_sharpe": self.champion_sharpe,
+            "tsv_path": str(tsv_path)
+        }
+    
+    def _update_champion(self, result: Dict):
+        """Update the champion file with new best result."""
+        champion_file = self.output_dir / "current_champion.json"
+        
+        champion_data = {
+            "version": f"v{self.session_id}-promoted",
+            "strategy": result.get("strategy"),
+            "params": result.get("variant_config", {}).get("changes", {}),
+            "sharpe": result.get("sharpe"),
+            "max_drawdown": result.get("max_drawdown"),
+            "win_rate": result.get("win_rate"),
+            "profit_factor": result.get("profit_factor"),
+            "total_return": result.get("total_return"),
+            "composite_score": result.get("sharpe", 0),  # Using Sharpe as the score
+            "run_id": result.get("run_id"),
+            "last_updated": datetime.now().isoformat()
+        }
+        
+        with open(champion_file, 'w') as f:
+            json.dump(champion_data, f, indent=2)
+        
+        print(f"Champion updated: {champion_file}")
+
+
+# ======================= CLI INTERFACE =======================
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Autonomous Strategy Research Loop",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python research_loop.py --strategy mean_reversion --runs 10
+  python research_loop.py --strategy momentum --runs 5
+  python research_loop.py --strategy mean_reversion --runs 3  # Quick test
+        """
+    )
+    
+    parser.add_argument(
+        "--strategy",
+        type=str,
+        default=DEFAULT_STRATEGY,
+        help=f"Strategy to research (default: {DEFAULT_STRATEGY})"
+    )
+    
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=10,
+        help="Number of iterations to run (default: 10)"
+    )
+    
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default="results",
+        help="Output directory for results (default: results)"
+    )
+    
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Quick mode: fewer iterations for testing"
+    )
+    
+    args = parser.parse_args()
+    
+    # Quick mode adjustments
+    runs = 3 if args.quick else args.runs
+    
+    # Create and run the research loop
+    loop = ResearchLoop(
+        strategy_name=args.strategy,
+        runs=runs,
+        output_dir=args.output_dir
+    )
+    
+    try:
+        summary = loop.run()
+        
+        print(f"\nFinal Summary:")
+        print(f"  Strategy: {summary['strategy']}")
+        print(f"  Total Runs: {summary['total_runs']}")
+        print(f"  Kept: {summary['keep_count']}, Discarded: {summary['discard_count']}, Crashed: {summary['crash_count']}")
+        
+        return 0
+    except KeyboardInterrupt:
+        print("\n\nResearch loop interrupted by user")
+        return 1
+    except Exception as e:
+        print(f"\n\nError in research loop: {e}")
+        import traceback
+        traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
