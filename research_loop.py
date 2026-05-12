@@ -286,27 +286,37 @@ class ResearchLoop:
         return variants
     
     def _create_default_variants(self) -> List[Dict]:
-        """Create default variants for testing when no variant files exist."""
-        base_params = {
-            "rsi_period": 14,
-            "rsi_oversold": 30,
-            "rsi_overbought": 70,
-            "stop_loss_percent": 5.0,
-            "take_profit_percent": 8.0
-        }
+        """Create default variants for testing when no variant files exist.
+        
+        Generates a focused grid of parameter combinations to avoid zero-signal bug.
+        """
+        # Wider parameter ranges to avoid zero-signal bug
+        rsi_oversold_range = [20, 25, 30, 35, 40, 45]       # 20 to 45 (6 values)
+        bb_std_range = [1.5, 2.0, 2.5, 3.0]                 # 1.5 to 3.0 (4 values)
+        stop_loss_range = [3.0, 5.0, 8.0, 12.0]              # 3.0 to 12.0 (4 values)
+        take_profit_range = [5.0, 10.0, 15.0, 20.0]          # 5.0 to 20.0 (4 values)
         
         variants = []
-        for i in range(self.runs):
-            variant = {
-                "name": f"variant_{i+1}",
-                "strategy": self.strategy_name,
-                "changes": {
-                    "rsi_oversold": 25 + i,  # Vary RSI oversold
-                    "stop_loss": 4.0 + i * 0.5,  # Vary stop loss
-                },
-                "description": f"Auto-generated variant {i+1}"
-            }
-            variants.append(variant)
+        variant_idx = 1
+        
+        # Generate combinations - limited to ensure at least 20 variants but not excessive
+        for rsi_oversold in rsi_oversold_range:
+            for bb_std in bb_std_range:
+                for stop_loss in stop_loss_range:
+                    for take_profit in take_profit_range:
+                        variant = {
+                            "name": f"variant_{variant_idx}",
+                            "strategy": self.strategy_name,
+                            "changes": {
+                                "rsi_oversold": rsi_oversold,
+                                "bb_std": bb_std,
+                                "stop_loss_percent": stop_loss,
+                                "take_profit_percent": take_profit,
+                            },
+                            "description": f"Auto-generated variant {variant_idx}"
+                        }
+                        variants.append(variant)
+                        variant_idx += 1
         
         return variants
     
@@ -421,7 +431,9 @@ class ResearchLoop:
         if completed:
             result["status"] = self._determine_status(result)
             result["elapsed_seconds"] = elapsed
-            print(f"    ✓ Completed in {elapsed:.1f}s | Sharpe: {result.get('sharpe', 0):.3f} | Status: {result['status']}")
+            num_signals = len(result.get("trades", []))
+            params_hash = result.get("params_hash", "unknown")
+            print(f"    ✓ Completed in {elapsed:.1f}s | Sharpe: {result.get('sharpe', 0):.3f} | Trades: {num_signals} | Signals: {result.get('num_signals_generated', 0)} | Hash: {params_hash} | Status: {result['status']}")
         else:
             result["status"] = "crash"
             result["elapsed_seconds"] = elapsed

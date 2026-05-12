@@ -9,8 +9,9 @@ class MomentumStrategy(BaseStrategy):
     Growth segment strategy.
     Uses MA crossover + momentum filter with real EMA/SMA from pandas-ta.
     Volume confirmation and ATR for volatility-adjusted sizing.
+    Includes cooldown period after exits to prevent whipsaw re-entries.
     """
-    
+
     def __init__(self, config: Dict):
         super().__init__("Momentum", config)
         self.fast_ma = config.get("fast_ma", 50)
@@ -19,6 +20,8 @@ class MomentumStrategy(BaseStrategy):
         self.min_momentum = config.get("min_momentum", 1.05)
         self.volume_sma_period = config.get("volume_sma_period", 20)
         self.atr_period = config.get("atr_period", 14)
+        self.exit_cooldown_days = config.get("exit_cooldown_days", 5)
+        self.last_exit_time: Dict[str, datetime] = {}
 
     def _ema(self, values: List[float], length: int) -> float:
         """Compute EMA manually."""
@@ -65,7 +68,13 @@ class MomentumStrategy(BaseStrategy):
             recent_low = min(prices[-self.momentum_period:])
             position = self.get_position(symbol)
 
-            if fast > slow and current_price > recent_low * self.min_momentum and position == 0:
+            # Check if in cooldown period after recent exit
+            cooldown_elapsed = True
+            if symbol in self.last_exit_time:
+                days_since_exit = (datetime.now() - self.last_exit_time[symbol]).days
+                cooldown_elapsed = days_since_exit >= self.exit_cooldown_days
+
+            if fast > slow and current_price > recent_low * self.min_momentum and position == 0 and cooldown_elapsed:
                 reason = f"MA crossover + momentum (fast={fast:.2f} > slow={slow:.2f})"
                 if not volume_confirmed:
                     reason += " [volume not confirmed]"
@@ -78,6 +87,7 @@ class MomentumStrategy(BaseStrategy):
                     timestamp=datetime.now()
                 ))
             elif fast < slow and position > 0:
+                self.last_exit_time[symbol] = datetime.now()
                 signals.append(TradeSignal(
                     symbol=symbol,
                     action="sell",

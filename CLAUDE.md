@@ -28,6 +28,12 @@ research loop:
 - **AI coding**: `coding_agent.py` — implements code from instruction files
 - **Scheduling**: cron → `scheduled_research.py`
 
+## Protected Files (Haiku may not touch — Sonnet handles directly)
+- `config/alpaca.json` — broker credentials, never modify programmatically
+- `strategies/base.py` — base class all strategies inherit; changes break the whole fleet
+- `scheduled_research.py` — cron entry point; high blast radius
+- `coding_agent.py` — AI agent entry point; changes affect all strategy generation
+
 ## Commit Convention
 - Format: `vX.Y.Z - Short description`
 - Independent git repo — not part of WaldoAI versioning

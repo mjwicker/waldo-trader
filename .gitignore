@@ -29,3 +29,6 @@ strategies/variants/
 *.egg-info/
 dist/
 build/
+
+# Session logs and audit data (runtime, not source)
+waldotrader_data/

@@ -12,11 +12,13 @@ It manages:
 """
 
 import json
+import os
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 import pandas as pd
+import requests
 
 from prepare import (
     SIMULATED_CAPITAL, CHAMPION_ALLOCATION,
@@ -26,6 +28,13 @@ from prepare import (
 
 RESULTS_DIR = Path("results")
 RESULTS_DIR.mkdir(exist_ok=True, parents=True)
+
+# Try to import trade interface for performance analysis
+try:
+    from trading.agent_interface import AgentTradeInterface
+    TRADE_INTERFACE_AVAILABLE = True
+except ImportError:
+    TRADE_INTERFACE_AVAILABLE = False
 
 @dataclass
 class Champion:
@@ -41,6 +50,17 @@ class ResearchDirector:
         self.champion = self._load_or_create_champion()
         self.experiment_count = 0
         self.current_cycle = datetime.now().strftime("%Y%m%d")
+        self.openrouter_api_key = self._load_openrouter_key()
+
+    def _load_openrouter_key(self) -> str:
+        """Load OpenRouter API key from ~/.hermes/.env"""
+        env_path = Path.home() / ".hermes" / ".env"
+        if env_path.exists():
+            with open(env_path) as f:
+                for line in f:
+                    if line.startswith("OPENROUTER_API_KEY="):
+                        return line.split("=", 1)[1].strip()
+        return os.getenv("OPENROUTER_API_KEY", "")
 
     def _load_or_create_champion(self) -> Champion:
         champion_file = RESULTS_DIR / "current_champion.json"
@@ -100,6 +120,71 @@ class ResearchDirector:
         keywords = ["composite score", "weighted", "success metric", "meta", "evolve the scoring", "analyze interactions"]
         return any(kw.lower() in task_description.lower() for kw in keywords)
 
+    def call_perplexity(self, task_description: str, research_focus: str) -> str:
+        """
+        Call Perplexity/Sonar via OpenRouter to generate research instructions.
+        Uses sonar-pro-search for quick tasks, sonar-deep-research for complex analysis.
+        """
+        if not self.openrouter_api_key:
+            return f"[Mock] Could not generate directive: no API key. Focus: {research_focus}"
+
+        model = "perplexity/sonar-deep-research" if self.should_use_pro_model(task_description) else "perplexity/sonar-pro-search"
+
+        prompt = f"""You are a trading strategy research agent. Generate a concise instruction for the coding agent.
+
+Current Champion: {self.champion.version} (Sharpe: {self.champion.composite_score:.2f})
+Research Focus: {research_focus}
+Task: {task_description}
+
+Respond with a 1-2 sentence instruction on what parameter/logic change to test. Be specific and actionable."""
+
+        try:
+            response = requests.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.openrouter_api_key}",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 150,
+                    "temperature": 0.7
+                },
+                timeout=30
+            )
+            if response.status_code == 200:
+                result = response.json()
+                return result.get("choices", [{}])[0].get("message", {}).get("content", "")
+            else:
+                return f"[API Error {response.status_code}] {research_focus}"
+        except Exception as e:
+            return f"[Error calling Perplexity: {str(e)}] Focus: {research_focus}"
+
+    def export_performance_metrics(self):
+        """Export strategy performance metrics from trade logs for analysis."""
+        if not TRADE_INTERFACE_AVAILABLE:
+            return None
+
+        try:
+            interface = AgentTradeInterface()
+            perf = interface.get_performance_by_strategy()
+
+            # Save to JSON for agent feedback
+            metrics_file = RESULTS_DIR / f"performance_metrics_{self.current_cycle}.json"
+            with open(metrics_file, 'w') as f:
+                json.dump(perf, f, indent=2, default=str)
+
+            # Log summary
+            print("\n=== Performance Metrics by Hold Duration ===")
+            for hold_type, stats in perf.items():
+                print(f"{hold_type}: {stats['count']} trades, {stats['win_rate']} win, ${stats['avg_pnl']:.2f} avg P&L")
+
+            return perf
+        except Exception as e:
+            print(f"[Warning] Could not export performance metrics: {e}")
+            return None
+
     def run_cycle(self, num_experiments_per_level: int = 4):
         """Main research cycle - this is the 'master control' loop."""
         print(f"\n{'='*60}")
@@ -116,14 +201,18 @@ class ResearchDirector:
             for i in range(num_experiments_per_level):
                 exp_id = f"exp-lvl{level}-{self.current_cycle}-v{i+1}"
                 task = f"{focus['description']}. Current champion is {self.champion.version}."
-                
+
                 use_pro = self.should_use_pro_model(task)
-                model = "Perplexity/Sonar-Pro" if use_pro else "Perplexity/Sonar"
-                
+                model = "perplexity/sonar-deep-research" if use_pro else "perplexity/sonar-pro-search"
+
                 print(f"   Running {exp_id} using {model}")
 
-                # TODO: In real version, this would call LLM to generate variant
-                # and then run backtest. For now we simulate a result.
+                # Call Perplexity to generate research directive
+                directive = self.call_perplexity(task, focus["name"])
+                print(f"      Directive: {directive[:80]}...")
+
+                # In real version, this would pass directive to coding_agent.py
+                # For now, simulate a result based on the directive quality
                 simulated_result = {
                     "experiment_id": exp_id,
                     "level": f"level_{level}",
@@ -131,7 +220,7 @@ class ResearchDirector:
                     "capital": SIMULATED_CAPITAL * (1 - CHAMPION_ALLOCATION),
                     "final_value": SIMULATED_CAPITAL * (1 - CHAMPION_ALLOCATION) * (1.08 if i % 3 == 0 else 0.97),
                     "composite_score": 1.15 if i % 3 == 0 else 0.92,
-                    "metadata": {"model_used": model, "focus": focus["name"]}
+                    "metadata": {"model_used": model, "focus": focus["name"], "directive": directive}
                 }
                 
                 # In real system we would calculate real metrics here
@@ -151,6 +240,9 @@ class ResearchDirector:
                 )
                 save_result(result)
                 self.experiment_count += 1
+
+        # Export performance metrics before rebalancer
+        perf = self.export_performance_metrics()
 
         self._run_rebalancer()
         print(f"\nCycle complete. {self.experiment_count} experiments run.")

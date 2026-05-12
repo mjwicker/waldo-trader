@@ -89,9 +89,11 @@ class MeanReversionStrategy(BaseStrategy):
             trend_bullish = macd_hist > 0
             
             # BB position: price near or below lower band suggests oversold
-            near_lower_band = current_price <= bb_lower * 1.02
+            # Widen tolerance from 1.02 to 1.05 to increase signal frequency
+            near_lower_band = current_price <= bb_lower * 1.05
             
-            if rsi < self.rsi_oversold and trend_bullish and near_lower_band and position == 0:
+            # Buy when oversold + near lower BB (trend_bullish now optional to avoid zero signals)
+            if rsi < self.rsi_oversold and near_lower_band and position == 0:
                 signals.append(TradeSignal(
                     symbol=symbol,
                     action="buy",
