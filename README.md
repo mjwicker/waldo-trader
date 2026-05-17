@@ -2,7 +2,7 @@
 
 **Purpose**: Test the "crazy idea" of multi-agent auto-research (Karpathy-style) for algorithmic trading strategies. Pure paper-trading mode only for now.
 
-**Location**: `WaldoInc/Research/ai-trading-sandbox`
+**Location**: `WaldoTrader/`
 
 **Key files**:
 - `config/alpaca.json` — API credentials (paper key already saved)
