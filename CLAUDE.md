@@ -39,6 +39,28 @@ research loop:
 - Independent git repo — not part of WaldoAI versioning
 - Co-authored commits: `Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>`
 
+### Before Every Commit
+1. Update `Wiki/projects/waldo-trader/changelog.md` — new entry at top (ADDED/FIXED/CHANGED/REMOVED + WHY); explain why changes were made, not just what changed
+2. Stage changelog + code in one commit
+3. Append to `Wiki/log.md`: `## [YYYY-MM-DD] claude | commit | waldo-trader — vX.Y.Z description`
+4. Update `Wiki/sprint.md` task status if applicable (🔵 → ✅)
+
+Do NOT report a task as complete until the changelog entry is staged.
+
+## Key Claims
+
+These are verifiable code-state facts. `doc-check` runs each command and reports VERIFIED or WRONG.
+
+| Claim | Verify with |
+|-------|-------------|
+| All pipeline entry points exist | `test -f scheduled_research.py && test -f research_loop.py && test -f research_director.py` |
+| Strategy base class exists | `test -f strategies/base.py` |
+| Both active strategies exist | `test -f strategies/momentum.py && test -f strategies/mean_reversion.py` |
+| Strategy variants directory exists | `test -d strategies/variants` |
+| Backtester exists | `test -f backtest.py` |
+| Alpaca client exists | `test -f alpaca_client.py` |
+| Coding agent exists | `test -f coding_agent.py` |
+
 ## Shared-State Discipline
 After any significant task or session:
 1. Append to `~/Documents/Waldo/Wiki/log.md`:

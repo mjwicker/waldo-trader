@@ -157,6 +157,83 @@ def test_equity_curve_integrity():
     assert bt.equity_curve[0] == 5000.0
 
 
+def test_compute_position_size_basic():
+    """_compute_position_size respects 20% cash reserve and divides equally."""
+    strategy = DummyStrategy()
+    bt = Backtester(strategy, dry_run=True, initial_capital=10_000.0)
+    # With 10 signals: tradeable = 10000 * 0.80 = 8000; per signal = 800
+    per_signal = bt._compute_position_size(cash=10_000.0, n_signals=10)
+    assert abs(per_signal - 800.0) < 0.01
+
+    # With 1 signal: tradeable = 8000; per signal = 8000
+    per_signal_one = bt._compute_position_size(cash=10_000.0, n_signals=1)
+    assert abs(per_signal_one - 8000.0) < 0.01
+
+    # Zero signals → 0
+    assert bt._compute_position_size(cash=10_000.0, n_signals=0) == 0.0
+
+
+def test_simultaneous_buy_signals_do_not_exhaust_capital():
+    """Regression: 20+ simultaneous buy signals must not consume > 80% of capital each.
+
+    This is the T-TRADER regression guard. Before the fix, each signal independently
+    allocated 10% of current_capital, so N signals could consume far more than intended.
+    After the fix, all N buy signals share 80% of the portfolio with 20% held in reserve.
+    """
+    capital = 10_000.0
+    n_signals = 20
+    price = 100.0
+
+    # Build 20 buy signals for 20 different symbols
+    timestamp = datetime(2024, 1, 1)
+    multi_signals = [
+        TradeSignal(
+            symbol=f"SYM{i}",
+            action="buy",
+            quantity=0.0,  # auto-sized by backtester
+            price=price,
+            reason="test",
+            timestamp=timestamp,
+        )
+        for i in range(n_signals)
+    ]
+
+    class MultiBuyStrategy(BaseStrategy):
+        def __init__(self):
+            super().__init__("Multi", {})
+            self._fired = False
+
+        def generate_signals(self, market_data):
+            if not self._fired:
+                self._fired = True
+                return multi_signals
+            return []
+
+    strategy = MultiBuyStrategy()
+    bt = Backtester(strategy, dry_run=True, initial_capital=capital)
+
+    # Build synthetic data for all 20 symbols
+    data = {}
+    for i in range(n_signals):
+        sym = f"SYM{i}"
+        data[sym] = {
+            "prices": [price] * 60,
+            "volumes": [1_000_000.0] * 60,
+            "timestamps": [timestamp + timedelta(days=j) for j in range(60)],
+        }
+
+    result = bt.run(data)
+
+    # After all 20 simultaneous buys: capital remaining >= 20% reserve
+    remaining = bt.current_capital
+    # Each of the 20 buys consumed (10000 * 0.80 / 20) = 400 in capital
+    # After 20 buys: spent = 20 * 400 = 8000; remaining = 2000 (20% reserve)
+    assert remaining >= capital * 0.15, (
+        f"Capital exhausted: {remaining:.2f} remaining from {capital:.2f} "
+        f"after {n_signals} simultaneous buy signals"
+    )
+
+
 @pytest.mark.slow
 def test_backtester_slow_full_metrics():
     """Slow integration-style test: more bars + real strategies (still deterministic)."""

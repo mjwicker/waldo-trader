@@ -319,6 +319,19 @@ class Backtester:
                         del self.positions[symbol]
                         del self.entry_times[symbol]
 
+    def _compute_position_size(
+        self, cash: float, n_signals: int, reserve_pct: float = 0.20
+    ) -> float:
+        """Return per-signal capital allocation with a cash reserve floor.
+
+        Divides tradeable cash (cash * (1 - reserve_pct)) equally across
+        n_signals so simultaneous buy signals cannot exhaust the portfolio.
+        Returns 0 if n_signals is 0 or tradeable cash is insufficient.
+        """
+        if n_signals <= 0 or cash <= 0:
+            return 0.0
+        return (cash * (1.0 - reserve_pct)) / n_signals
+
     def _update_equity(self, current_time: datetime):
         """Update equity curve with current portfolio value."""
         # Calculate unrealized P&L
@@ -412,6 +425,20 @@ class Backtester:
 
             # Get signals from strategy
             signals = self.strategy.generate_signals(market_data)
+
+            # Pre-size buy signals: divide tradeable capital equally across all
+            # buys on this bar so simultaneous signals don't exhaust the portfolio.
+            n_buys = sum(1 for s in signals if s.action == "buy")
+            if n_buys > 0:
+                per_signal_dollars = self._compute_position_size(
+                    self.current_capital, n_buys
+                )
+                for signal in signals:
+                    if signal.action == "buy" and signal.quantity <= 0:
+                        signal.quantity = (
+                            per_signal_dollars / signal.price
+                            if signal.price > 0 else 0.0
+                        )
 
             # Process signals
             for signal in signals:
