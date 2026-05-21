@@ -416,7 +416,8 @@ class Backtester:
                         "entry_price": (
                             data.get("entry_price") or
                             (prices[0] if prices else 0)
-                        )
+                        ),
+                        "bar_time": timestamp,
                     }
 
                     # Add current position info if we have a position
@@ -443,6 +444,13 @@ class Backtester:
             # Process signals
             for signal in signals:
                 self._process_signal(signal, timestamp)
+
+            # Sync strategy's position view with the backtester's actual filled state.
+            # Strategies emit buy signals with quantity=0 and the backtester sizes them;
+            # without this sync, strategy.get_position() always returns 0, blocking sells.
+            self.strategy.current_positions = {
+                sym: pos.quantity for sym, pos in self.positions.items()
+            }
 
             # Update equity with current prices
             unrealized_pl = 0.0

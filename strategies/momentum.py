@@ -57,6 +57,7 @@ class MomentumStrategy(BaseStrategy):
 
             current_price = prices[-1]
             current_volume = volumes[-1] if volumes else 1.0
+            bar_time = data.get("bar_time", datetime.now())
 
             fast = self._ema(prices, self.fast_ma)
             slow = self._sma(prices, self.slow_ma)
@@ -68,10 +69,10 @@ class MomentumStrategy(BaseStrategy):
             recent_low = min(prices[-self.momentum_period:])
             position = self.get_position(symbol)
 
-            # Check if in cooldown period after recent exit
+            # Check if in cooldown period after recent exit (use bar_time for sim correctness)
             cooldown_elapsed = True
             if symbol in self.last_exit_time:
-                days_since_exit = (datetime.now() - self.last_exit_time[symbol]).days
+                days_since_exit = (bar_time - self.last_exit_time[symbol]).days
                 cooldown_elapsed = days_since_exit >= self.exit_cooldown_days
 
             if fast > slow and current_price > recent_low * self.min_momentum and position == 0 and cooldown_elapsed:
@@ -84,17 +85,17 @@ class MomentumStrategy(BaseStrategy):
                     quantity=0.0,
                     price=current_price,
                     reason=reason,
-                    timestamp=datetime.now()
+                    timestamp=bar_time,
                 ))
             elif fast < slow and position > 0:
-                self.last_exit_time[symbol] = datetime.now()
+                self.last_exit_time[symbol] = bar_time
                 signals.append(TradeSignal(
                     symbol=symbol,
                     action="sell",
                     quantity=position,
                     price=current_price,
                     reason="MA crossover bearish - exit",
-                    timestamp=datetime.now()
+                    timestamp=bar_time,
                 ))
 
         return signals

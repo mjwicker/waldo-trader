@@ -69,8 +69,9 @@ class MeanReversionStrategy(BaseStrategy):
             prices = data.get("prices")
             if prices is None or len(prices) < 50:
                 continue
-                
+
             current_price = prices[-1]
+            bar_time = data.get("bar_time", datetime.now())
             position = self.get_position(symbol)
             
             # Compute indicators manually
@@ -99,7 +100,7 @@ class MeanReversionStrategy(BaseStrategy):
                     quantity=0.0,
                     price=current_price,
                     reason=f"Oversold (RSI={rsi:.1f}, BB lower={bb_lower:.2f}, MACD hist={macd_hist:.4f})",
-                    timestamp=datetime.now()
+                    timestamp=bar_time,
                 ))
             elif position > 0:
                 entry_price = data.get("entry_price", current_price)
@@ -110,7 +111,7 @@ class MeanReversionStrategy(BaseStrategy):
                         quantity=position,
                         price=current_price,
                         reason="Take profit reached",
-                        timestamp=datetime.now()
+                        timestamp=bar_time,
                     ))
                 elif current_price <= entry_price * (1 - self.stop_loss_percent/100):
                     signals.append(TradeSignal(
@@ -119,7 +120,7 @@ class MeanReversionStrategy(BaseStrategy):
                         quantity=position,
                         price=current_price,
                         reason="Stop loss triggered",
-                        timestamp=datetime.now()
+                        timestamp=bar_time,
                     ))
         
         return signals

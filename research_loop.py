@@ -400,7 +400,16 @@ class ResearchLoop:
         """Determine if result should be kept or discarded based on Sharpe."""
         if result.get("status") in ["timeout", "crash", "error"]:
             return "crash"
-        
+
+        # Detect structurally degenerate runs: all buys, no sells, no round-trips.
+        # win_rate=0 + profit_factor=inf + trades>0 is the exact signature of the
+        # position-tracking desync bug (strategy never sees position > 0 → never sells).
+        num_trades = result.get("num_trades", 0)
+        win_rate = result.get("win_rate", 0.0)
+        profit_factor = result.get("profit_factor", 0.0)
+        if num_trades > 0 and win_rate == 0.0 and profit_factor == float("inf"):
+            return "degenerate"
+
         sharpe = result.get("sharpe", 0)
         
         # Keep if beats champion threshold
