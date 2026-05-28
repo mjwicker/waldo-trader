@@ -8,7 +8,9 @@ and iteratively improves the strategy.
 
 Usage:
     CLI:  python research_loop.py --strategy mean_reversion --runs 10
+          python research_loop.py --per-candidate --runs 10
     Module: from research_loop import ResearchLoop; loop.run()
+             loop.run_per_candidate()  # routes each symbol to its best family
 """
 
 import argparse
@@ -32,6 +34,7 @@ from prepare import (
     calculate_metrics, calculate_composite_score,
     download_data, GROWTH_TICKERS, STABLE_TICKERS
 )
+from regime_classifier import classify_candidates, strategy_family_for_regime
 
 # Constants
 VARIANTS_DIR = Path("strategies/variants")
@@ -555,6 +558,157 @@ class ResearchLoop:
             "tsv_path": str(tsv_path)
         }
     
+    def _load_variants_for_family(self, family: str) -> List[Dict]:
+        """Return variants belonging to *family* ("momentum" or "mean_reversion").
+
+        Temporarily swaps self.strategy_name so the existing _load_variants()
+        filtering logic is reused without duplication.
+        """
+        original = self.strategy_name
+        self.strategy_name = family
+        try:
+            return self._load_variants()
+        finally:
+            self.strategy_name = original
+
+    def _run_backtest_for_symbol(
+        self,
+        symbol: str,
+        symbol_data: Dict,
+        variant: Dict,
+        iteration: int,
+    ) -> Dict:
+        """Run a single backtest for one symbol using one variant config.
+
+        Builds a market_data dict containing only *symbol* so the backtest is
+        scoped to that instrument.
+        """
+        run_id = f"{symbol}_{variant.get('name', 'unknown')}_{iteration}_{uuid.uuid4().hex[:6]}"
+        start_time = time.time()
+
+        single_symbol_data = {symbol: symbol_data}
+        result, completed = run_backtest_with_timeout(
+            variant, single_symbol_data, run_id, timeout=BACKTEST_TIMEOUT_SECONDS
+        )
+
+        elapsed = time.time() - start_time
+        result["symbol"] = symbol
+
+        if completed:
+            result["status"] = self._determine_status(result)
+            result["elapsed_seconds"] = elapsed
+        else:
+            result["status"] = "crash"
+            result["elapsed_seconds"] = elapsed
+
+        return result
+
+    def run_per_candidate(self) -> Dict[str, Any]:
+        """
+        Per-candidate strategy-family sweep.
+
+        Pre-pass: profiles each instrument's price history (Hurst exponent,
+        ADX, return autocorrelation) and routes it to the appropriate strategy
+        family.  Trending instruments run momentum variants; ranging instruments
+        run mean_reversion variants.
+
+        Returns a summary dict compatible with run().
+        """
+        print(f"\n{'='*60}")
+        print("RESEARCH LOOP — Per-Candidate Family Selector")
+        print(f"Champion Sharpe: {self.champion_sharpe:.3f}")
+        print(f"Iterations per symbol-variant pair: {self.runs}")
+        print(f"{'='*60}\n")
+
+        # ── 1. Load all market data ──────────────────────────────────────
+        self._load_market_data()
+        print(f"Loaded {len(self.market_data)} symbols\n")
+
+        # ── 2. Regime pre-pass ──────────────────────────────────────────
+        print("Classifying instrument regimes...")
+        regimes = classify_candidates(self.market_data)
+
+        trending_symbols = [s for s, r in regimes.items() if r == "trending"]
+        ranging_symbols  = [s for s, r in regimes.items() if r == "ranging"]
+
+        print(f"  Trending ({len(trending_symbols)}): {trending_symbols}")
+        print(f"  Ranging  ({len(ranging_symbols)}):  {ranging_symbols}\n")
+
+        # ── 3. Load variants per family ──────────────────────────────────
+        momentum_variants     = self._load_variants_for_family("momentum")
+        mean_rev_variants     = self._load_variants_for_family("mean_reversion")
+
+        print(f"Momentum variants: {len(momentum_variants)}")
+        print(f"Mean-reversion variants: {len(mean_rev_variants)}\n")
+
+        # ── 4. Run backtests ─────────────────────────────────────────────
+        all_results: List[Dict] = []
+        keep_count = discard_count = crash_count = 0
+
+        for symbol, regime in regimes.items():
+            symbol_data = self.market_data.get(symbol)
+            if symbol_data is None or (hasattr(symbol_data, "empty") and symbol_data.empty):
+                print(f"  Skipping {symbol}: no data")
+                continue
+
+            family   = strategy_family_for_regime(regime)
+            variants = momentum_variants if family == "momentum" else mean_rev_variants
+
+            print(f"\n── {symbol} [{regime} → {family}] ──")
+
+            for i in range(self.runs):
+                for variant in variants:
+                    result = self._run_backtest_for_symbol(symbol, symbol_data, variant, i + 1)
+                    all_results.append(result)
+
+                    if result["status"] == "keep":
+                        keep_count += 1
+                    elif result["status"] == "discard":
+                        discard_count += 1
+                    else:
+                        crash_count += 1
+
+                    sharpe_str = f"{result.get('sharpe', 0):.3f}" if result["status"] not in ("crash", "timeout") else "n/a"
+                    print(
+                        f"  [{symbol}] {variant.get('name', '?')} iter={i+1} "
+                        f"Sharpe={sharpe_str} status={result['status']}"
+                    )
+                    self._save_json_result(result)
+
+        # ── 5. Save TSV + champion update ────────────────────────────────
+        tsv_path = self._save_tsv_result(all_results)
+
+        completed = [r for r in all_results if r["status"] not in ("crash", "timeout", "error")]
+        best = max(completed, key=lambda r: r.get("sharpe", 0)) if completed else None
+
+        print(f"\n{'='*60}")
+        print("Per-candidate sweep complete!")
+        print(f"Results: {keep_count} keep / {discard_count} discard / {crash_count} crash")
+
+        if best:
+            print(
+                f"Best: Sharpe={best.get('sharpe', 0):.4f}  "
+                f"symbol={best.get('symbol', '?')}  "
+                f"run_id={best.get('run_id', '?')}"
+            )
+            if best.get("sharpe", 0) > self.champion_sharpe:
+                print(f"New champion! {best.get('sharpe', 0):.4f} > {self.champion_sharpe:.4f}")
+                self._update_champion(best)
+
+        return {
+            "session_id": self.session_id,
+            "mode": "per_candidate",
+            "regimes": regimes,
+            "total_runs": self.runs,
+            "variants_tested": len(momentum_variants) + len(mean_rev_variants),
+            "all_results": all_results,
+            "keep_count": keep_count,
+            "discard_count": discard_count,
+            "crash_count": crash_count,
+            "champion_sharpe": self.champion_sharpe,
+            "tsv_path": str(tsv_path),
+        }
+
     def _update_champion(self, result: Dict):
         """Update the champion file with new best result."""
         champion_file = self.output_dir / "current_champion.json"
@@ -619,21 +773,35 @@ Examples:
         action="store_true",
         help="Quick mode: fewer iterations for testing"
     )
-    
+
+    parser.add_argument(
+        "--per-candidate",
+        action="store_true",
+        dest="per_candidate",
+        help=(
+            "Per-candidate mode: profile each instrument's regime (Hurst, ADX, "
+            "autocorrelation) and route it to momentum or mean_reversion variants "
+            "automatically.  Ignores --strategy."
+        )
+    )
+
     args = parser.parse_args()
-    
+
     # Quick mode adjustments
     runs = 3 if args.quick else args.runs
-    
+
     # Create and run the research loop
     loop = ResearchLoop(
         strategy_name=args.strategy,
         runs=runs,
         output_dir=args.output_dir
     )
-    
+
     try:
-        summary = loop.run()
+        if args.per_candidate:
+            summary = loop.run_per_candidate()
+        else:
+            summary = loop.run()
         
         print(f"\nFinal Summary:")
         print(f"  Strategy: {summary['strategy']}")
