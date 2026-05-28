@@ -247,77 +247,103 @@ class ResearchLoop:
         return 1.0  # Default baseline
     
     def _load_variants(self) -> List[Dict]:
-        """Load all strategy variants for the specified strategy."""
+        """Load all strategy variants for the specified strategy.
+
+        Filtering uses the explicit 'strategy' field in each variant JSON.
+        Files without a 'strategy' field are skipped to avoid cross-strategy
+        contamination (e.g. mean_reversion metric files being loaded as
+        momentum variants and producing identical default-parameter backtests).
+        """
         variants = []
-        pattern = f"strategies/variants/*_{self.strategy_name}*.json"
-        
-        # Also try loading all variants and filter by strategy name
+
         for variant_file in VARIANTS_DIR.glob("*.json"):
             try:
                 with open(variant_file) as f:
                     config = json.load(f)
-                    # Add strategy to config if not present
-                    if "strategy" not in config:
-                        # Infer from filename
-                        fname = variant_file.stem
-                        if "mean_reversion" in fname or "rsi" in fname or "parameter" in fname:
-                            config["strategy"] = "mean_reversion"
-                        elif "momentum" in fname or "ma" in fname:
-                            config["strategy"] = "momentum"
-                        else:
-                            config["strategy"] = self.strategy_name
-                    
-                    # Filter by strategy name if specified
-                    if self.strategy_name and config.get("strategy") != self.strategy_name:
-                        # Try matching on variant name
-                        if self.strategy_name not in variant_file.name:
-                            continue
-                    
-                    config["_source_file"] = str(variant_file)
-                    variants.append(config)
+
+                # Require explicit strategy field — no filename inference.
+                # Variants without 'strategy' are ambiguous; skip them so they
+                # don't silently collapse to default parameters.
+                if "strategy" not in config:
+                    print(f"  Skipping {variant_file.name}: no 'strategy' field (add one to include it)")
+                    continue
+
+                # Filter to the requested strategy only
+                if config.get("strategy") != self.strategy_name:
+                    continue
+
+                config["_source_file"] = str(variant_file)
+                variants.append(config)
             except Exception as e:
                 print(f"Warning: Could not load {variant_file}: {e}")
-        
-        # If no variants found, create some default ones for testing
+
+        # If no variants found, generate a parameter grid for testing
         if not variants:
-            print(f"No variants found for strategy '{self.strategy_name}', creating defaults")
+            print(f"No variants found for strategy '{self.strategy_name}', generating parameter grid")
             variants = self._create_default_variants()
-        
+
         return variants
     
     def _create_default_variants(self) -> List[Dict]:
         """Create default variants for testing when no variant files exist.
-        
-        Generates a focused grid of parameter combinations to avoid zero-signal bug.
+
+        Generates a strategy-appropriate parameter grid.  Each grid uses axes
+        that actually affect the target strategy so variants produce distinct
+        backtest results rather than all collapsing to default parameters.
         """
-        # Wider parameter ranges to avoid zero-signal bug
-        rsi_oversold_range = [20, 25, 30, 35, 40, 45]       # 20 to 45 (6 values)
-        bb_std_range = [1.5, 2.0, 2.5, 3.0]                 # 1.5 to 3.0 (4 values)
-        stop_loss_range = [3.0, 5.0, 8.0, 12.0]              # 3.0 to 12.0 (4 values)
-        take_profit_range = [5.0, 10.0, 15.0, 20.0]          # 5.0 to 20.0 (4 values)
-        
         variants = []
         variant_idx = 1
-        
-        # Generate combinations - limited to ensure at least 20 variants but not excessive
-        for rsi_oversold in rsi_oversold_range:
-            for bb_std in bb_std_range:
-                for stop_loss in stop_loss_range:
-                    for take_profit in take_profit_range:
-                        variant = {
-                            "name": f"variant_{variant_idx}",
-                            "strategy": self.strategy_name,
-                            "changes": {
-                                "rsi_oversold": rsi_oversold,
-                                "bb_std": bb_std,
-                                "stop_loss_percent": stop_loss,
-                                "take_profit_percent": take_profit,
-                            },
-                            "description": f"Auto-generated variant {variant_idx}"
-                        }
-                        variants.append(variant)
-                        variant_idx += 1
-        
+
+        if self.strategy_name == "momentum":
+            # Momentum axes: MA pair, momentum period, threshold, cooldown
+            fast_slow_pairs = [(5, 20), (10, 50), (20, 100), (30, 90), (50, 200)]
+            momentum_periods = [10, 20, 30]
+            min_momentum_values = [1.02, 1.05, 1.08]
+            cooldown_days = [2, 5]
+
+            for fast_ma, slow_ma in fast_slow_pairs:
+                for momentum_period in momentum_periods:
+                    for min_momentum in min_momentum_values:
+                        for cooldown in cooldown_days:
+                            variant = {
+                                "name": f"momentum_grid_{variant_idx}",
+                                "strategy": "momentum",
+                                "changes": {
+                                    "fast_ma": fast_ma,
+                                    "slow_ma": slow_ma,
+                                    "momentum_period": momentum_period,
+                                    "min_momentum": min_momentum,
+                                    "exit_cooldown_days": cooldown,
+                                },
+                                "description": f"Auto-generated momentum variant {variant_idx}: fast={fast_ma}, slow={slow_ma}, period={momentum_period}, threshold={min_momentum}"
+                            }
+                            variants.append(variant)
+                            variant_idx += 1
+        else:
+            # Mean reversion axes: RSI oversold level, BB std dev, stop/take-profit
+            rsi_oversold_range = [20, 25, 30, 35, 40, 45]
+            bb_std_range = [1.5, 2.0, 2.5, 3.0]
+            stop_loss_range = [3.0, 5.0, 8.0, 12.0]
+            take_profit_range = [5.0, 10.0, 15.0, 20.0]
+
+            for rsi_oversold in rsi_oversold_range:
+                for bb_std in bb_std_range:
+                    for stop_loss in stop_loss_range:
+                        for take_profit in take_profit_range:
+                            variant = {
+                                "name": f"mean_rev_grid_{variant_idx}",
+                                "strategy": self.strategy_name,
+                                "changes": {
+                                    "rsi_oversold": rsi_oversold,
+                                    "bb_std": bb_std,
+                                    "stop_loss_percent": stop_loss,
+                                    "take_profit_percent": take_profit,
+                                },
+                                "description": f"Auto-generated mean_reversion variant {variant_idx}"
+                            }
+                            variants.append(variant)
+                            variant_idx += 1
+
         return variants
     
     def _load_market_data(self) -> Dict:
