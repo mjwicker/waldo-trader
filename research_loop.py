@@ -211,11 +211,11 @@ def run_backtest_with_timeout(
 class ResearchLoop:
     """
     Autonomous research loop for strategy iteration.
-    
+
     Loads variants, runs backtests, compares to champion,
     and logs results for human review.
     """
-    
+
     def __init__(
         self,
         strategy_name: str = DEFAULT_STRATEGY,
@@ -228,14 +228,17 @@ class ResearchLoop:
         self.champion_threshold = champion_threshold
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True, parents=True)
-        
+
         # State
         self.champion_sharpe = self._load_champion_sharpe()
         self.run_history: List[Dict] = []
         self.market_data: Dict = {}
-        
+
         # Timestamp for this research session
         self.session_id = datetime.now().strftime("%Y%m%d")
+
+        # Trade count guard
+        self.trade_count_threshold = self._compute_trade_count_threshold()
         
     def _load_champion_sharpe(self) -> float:
         """Load the current champion's Sharpe ratio."""
@@ -248,6 +251,75 @@ class ResearchLoop:
             except Exception:
                 pass
         return 1.0  # Default baseline
+
+    def _compute_trade_count_threshold(self) -> int:
+        """
+        Compute the trade count threshold from recent results.
+
+        Scans the last 10 TSV result files (by date), collects num_trades
+        from each row, computes mean of means, and uses that as the threshold.
+        Falls back to hard cap of 200 if fewer than 3 prior runs exist.
+
+        Returns:
+            int: The trade count threshold (max 200).
+        """
+        trade_counts = []
+
+        # Find all TSV files in results directory
+        tsv_files = sorted(
+            self.output_dir.glob("backtest_*.tsv"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )[:10]  # Last 10 files
+
+        for tsv_file in tsv_files:
+            try:
+                df = pd.read_csv(tsv_file, sep="\t")
+                if "win_rate" in df.columns:
+                    # Only consider rows with valid trade data
+                    trade_counts.extend(df["run_id"].notna().sum())
+            except Exception:
+                pass
+
+        # Calculate mean or use hard cap
+        if len(trade_counts) >= 3:
+            # Extract actual trade count values from JSON results instead
+            # since TSV doesn't have trade_count field
+            trade_count_values = self._extract_trade_counts_from_json()
+            if len(trade_count_values) >= 3:
+                threshold = int(np.mean(trade_count_values)) * 2  # Allow 2x mean
+                return min(threshold, 200)  # Cap at 200
+
+        return 200  # Hard cap fallback
+
+    def _extract_trade_counts_from_json(self) -> List[int]:
+        """
+        Extract num_trades from recent JSON result files.
+
+        Reads the last 10 sweeps worth of results and collects trade counts.
+
+        Returns:
+            List[int]: List of trade counts from completed runs.
+        """
+        trade_counts = []
+
+        # Find all JSON result files
+        json_files = sorted(
+            self.output_dir.glob("backtest_*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )[:200]  # Last 200 files (roughly last 10-20 sweeps)
+
+        for json_file in json_files:
+            try:
+                with open(json_file) as f:
+                    result = json.load(f)
+                    if "num_trades" in result and result.get("status") == "completed":
+                        trade_counts.append(result["num_trades"])
+            except Exception:
+                pass
+
+        return trade_counts
     
     def _load_variants(self) -> List[Dict]:
         """Load all strategy variants for the specified strategy.
@@ -425,6 +497,35 @@ class ResearchLoop:
         else:
             return obj
     
+    def _validate_trade_count(self, result: Dict) -> str:
+        """
+        Validate trade count is within acceptable bounds.
+
+        Checks if num_trades exceeds the dynamically computed threshold.
+        Fails fast with a descriptive error if exceeded.
+
+        Args:
+            result: Backtest result dict with num_trades field.
+
+        Returns:
+            str: Either empty string (pass) or error message (fail).
+
+        Raises:
+            AssertionError: If trade count exceeds threshold.
+        """
+        num_trades = result.get("num_trades", 0)
+
+        if num_trades > self.trade_count_threshold:
+            error_msg = (
+                f"Trade count explosion detected: {num_trades} trades exceed "
+                f"threshold of {self.trade_count_threshold}. "
+                f"This may indicate a signal-generation bug. "
+                f"Run ID: {result.get('run_id', 'unknown')}"
+            )
+            raise AssertionError(error_msg)
+
+        return ""
+
     def _determine_status(self, result: Dict) -> str:
         """Determine if result should be kept or discarded based on Sharpe."""
         if result.get("status") in ["timeout", "crash", "error"]:
@@ -440,7 +541,7 @@ class ResearchLoop:
             return "degenerate"
 
         sharpe = result.get("sharpe", 0)
-        
+
         # Keep if beats champion threshold
         if sharpe > self.champion_sharpe * (1 + self.champion_threshold):
             return "keep"
@@ -452,10 +553,10 @@ class ResearchLoop:
     def _run_single_iteration(self, variant: Dict, iteration: int) -> Dict:
         """Run a single backtest iteration."""
         run_id = f"{variant.get('name', 'unknown')}_{iteration}_{uuid.uuid4().hex[:6]}"
-        
+
         print(f"  → Running {run_id}...")
         start_time = time.time()
-        
+
         # Run backtest with timeout
         result, completed = run_backtest_with_timeout(
             variant,
@@ -463,10 +564,20 @@ class ResearchLoop:
             run_id,
             timeout=BACKTEST_TIMEOUT_SECONDS
         )
-        
+
         elapsed = time.time() - start_time
-        
+
         if completed:
+            # Validate trade count before determining status
+            try:
+                self._validate_trade_count(result)
+            except AssertionError as e:
+                result["status"] = "crash"
+                result["error"] = str(e)
+                result["elapsed_seconds"] = elapsed
+                print(f"    ✗ {str(e)}")
+                return result
+
             result["status"] = self._determine_status(result)
             result["elapsed_seconds"] = elapsed
             num_signals = len(result.get("trades", []))
@@ -476,7 +587,7 @@ class ResearchLoop:
             result["status"] = "crash"
             result["elapsed_seconds"] = elapsed
             print(f"    ✗ Timeout after {elapsed:.1f}s")
-        
+
         return result
     
     def run(self) -> Dict[str, Any]:
@@ -595,6 +706,15 @@ class ResearchLoop:
         result["symbol"] = symbol
 
         if completed:
+            # Validate trade count before determining status
+            try:
+                self._validate_trade_count(result)
+            except AssertionError as e:
+                result["status"] = "crash"
+                result["error"] = str(e)
+                result["elapsed_seconds"] = elapsed
+                return result
+
             result["status"] = self._determine_status(result)
             result["elapsed_seconds"] = elapsed
         else:
