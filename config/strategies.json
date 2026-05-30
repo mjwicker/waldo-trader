@@ -14,10 +14,11 @@
     }
   ],
   "global_rules": {
-    "max_daily_trades": 3,
+    "account_type": "cash",
+    "daily_deploy_rate": 0.30,
     "min_holding_days": 2,
     "max_position_size_percent": 25,
-    "portfolio_rebalance_frequency_days": 7,
-    "avoid_pdt_mode": true
+    "min_trade_dollars": 1.0,
+    "portfolio_rebalance_frequency_days": 7
   }
 }

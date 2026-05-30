@@ -88,11 +88,32 @@ class AlpacaPaperClient:
             console.print(f"[yellow]Could not fetch positions: {e}[/yellow]")
             return []
 
+    def get_settled_cash(self) -> float:
+        """Return settled cash available on a cash account (non-marginable buying power)."""
+        if not self.client:
+            return 0.0
+        try:
+            account = self.client.get_account()
+            return float(account.non_marginable_buying_power)
+        except Exception as e:
+            console.print(f"[yellow]Could not fetch settled cash: {e}[/yellow]")
+            return 0.0
+
+    def is_fractionable(self, symbol: str) -> bool:
+        """Return True if the symbol supports fractional share orders on Alpaca."""
+        if not self.client:
+            return False
+        try:
+            asset = self.client.get_asset(symbol)
+            return bool(asset.fractionable)
+        except Exception:
+            return False
+
     def get_status(self):
         """Return full dashboard info."""
         account = self.get_account()
         positions = self.get_positions()
-        
+
         return {
             "account": account,
             "positions": positions,
