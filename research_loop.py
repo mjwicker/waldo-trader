@@ -28,6 +28,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import numpy as np
 
+# Wiki path for cross-project audit
+WIKI_LOG_PATH = Path.home() / "Documents" / "Waldo" / "Wiki" / "log.md"
+
 # Local imports
 from prepare import (
     SIMULATED_CAPITAL, CHAMPION_ALLOCATION,
@@ -656,7 +659,7 @@ class ResearchLoop:
                 self._update_champion(best)
         
         # Return summary
-        return {
+        summary = {
             "session_id": self.session_id,
             "strategy": self.strategy_name,
             "total_runs": self.runs,
@@ -668,6 +671,11 @@ class ResearchLoop:
             "champion_sharpe": self.champion_sharpe,
             "tsv_path": str(tsv_path)
         }
+
+        # Log to Wiki/log.md for cross-project audit
+        self._log_to_wiki(summary)
+
+        return summary
     
     def _load_variants_for_family(self, family: str) -> List[Dict]:
         """Return variants belonging to *family* ("momentum" or "mean_reversion").
@@ -815,7 +823,7 @@ class ResearchLoop:
                 print(f"New champion! {best.get('sharpe', 0):.4f} > {self.champion_sharpe:.4f}")
                 self._update_champion(best)
 
-        return {
+        summary = {
             "session_id": self.session_id,
             "mode": "per_candidate",
             "regimes": regimes,
@@ -827,12 +835,18 @@ class ResearchLoop:
             "crash_count": crash_count,
             "champion_sharpe": self.champion_sharpe,
             "tsv_path": str(tsv_path),
+            "strategy": "per_candidate_sweep",  # For logging
         }
+
+        # Log to Wiki/log.md for cross-project audit
+        self._log_to_wiki(summary)
+
+        return summary
 
     def _update_champion(self, result: Dict):
         """Update the champion file with new best result."""
         champion_file = self.output_dir / "current_champion.json"
-        
+
         champion_data = {
             "version": f"v{self.session_id}-promoted",
             "strategy": result.get("strategy"),
@@ -846,11 +860,70 @@ class ResearchLoop:
             "run_id": result.get("run_id"),
             "last_updated": datetime.now().isoformat()
         }
-        
+
         with open(champion_file, 'w') as f:
             json.dump(champion_data, f, indent=2)
-        
+
         print(f"Champion updated: {champion_file}")
+
+    def _log_to_wiki(self, summary: Dict[str, Any]):
+        """
+        Append a summary line to Wiki/log.md after sweep completes.
+
+        Format: ## [YYYY-MM-DD] waldo-trader | backtest | sweep —
+                strategy: X, runs: N, best_sharpe: Y.YY, avg_trades: Z, status: OK/ALERT
+
+        Status is OK if all runs completed; ALERT if any crashes, timeouts, or degenerate.
+        """
+        all_results = summary.get("all_results", [])
+
+        if not all_results:
+            return  # Nothing to log if no results
+
+        # Calculate best_sharpe
+        completed_results = [r for r in all_results if r.get("status") not in ("crash", "timeout", "error", "degenerate")]
+        best_sharpe = max(
+            (r.get("sharpe", 0) for r in completed_results),
+            default=0.0
+        )
+
+        # Calculate avg_trades
+        all_trades = [r.get("num_trades", 0) for r in all_results if r.get("status") not in ("crash", "timeout", "error")]
+        avg_trades = sum(all_trades) / len(all_trades) if all_trades else 0
+
+        # Determine status
+        crash_count = sum(1 for r in all_results if r.get("status") in ("crash", "timeout", "error", "degenerate"))
+        status = "ALERT" if crash_count > 0 else "OK"
+
+        # Get strategy name
+        strategy = summary.get("strategy", "unknown")
+        num_runs = summary.get("total_runs", 0)
+
+        # Format log line
+        today = datetime.now().strftime("%Y-%m-%d")
+        log_line = (
+            f"## [{today}] waldo-trader | backtest | sweep — "
+            f"strategy: {strategy}, runs: {num_runs}, best_sharpe: {best_sharpe:.2f}, "
+            f"avg_trades: {avg_trades:.0f}, status: {status}\n"
+        )
+
+        # Append to Wiki/log.md
+        try:
+            # Read existing content
+            existing_content = ""
+            if WIKI_LOG_PATH.exists():
+                with open(WIKI_LOG_PATH, 'r') as f:
+                    existing_content = f.read()
+
+            # Prepend new entry
+            with open(WIKI_LOG_PATH, 'w') as f:
+                f.write(log_line)
+                if existing_content:
+                    f.write(existing_content)
+
+            print(f"Logged to Wiki/log.md: {log_line.strip()}")
+        except Exception as e:
+            print(f"Warning: Could not write to Wiki/log.md: {e}")
 
 
 # ======================= CLI INTERFACE =======================

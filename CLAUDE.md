@@ -62,8 +62,4 @@ These are verifiable code-state facts. `doc-check` runs each command and reports
 | Coding agent exists | `test -f coding_agent.py` |
 
 ## Shared-State Discipline
-After any significant task or session:
-1. Append to `~/Documents/Waldo/Wiki/log.md`:
-   `## [YYYY-MM-DD] claude | action | waldo-trader — subject`
-2. Update `Wiki/projects/waldo-trader/roadmap.md` if sprint state changed
-3. Update `Wiki/sprint.md` task status (⚪ → 🔵 when starting, 🔵 → ✅ when done)
+See parent `../.claude/CLAUDE.md` for shared-state rules. Also update `Wiki/projects/waldo-trader/roadmap.md` if sprint state changed.

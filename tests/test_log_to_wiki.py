@@ -1,0 +1,311 @@
+"""Tests for _log_to_wiki() method in ResearchLoop.
+
+Validates that backtest results are logged to Wiki/log.md in the correct format.
+Tests cover:
+  - Log line format matches spec exactly
+  - Zero completed results (should not crash)
+  - Mixed success/crash statuses (should show ALERT)
+  - File write permission handling when Wiki path doesn't exist
+"""
+
+import json
+import pytest
+from pathlib import Path
+from datetime import datetime
+from unittest.mock import patch, MagicMock
+
+from research_loop import ResearchLoop
+
+
+@pytest.fixture
+def temp_results(tmp_path: Path):
+    """Isolated results dir per test."""
+    return tmp_path / "results"
+
+
+@pytest.fixture
+def temp_wiki_log(tmp_path: Path):
+    """Temporary Wiki log directory for testing."""
+    wiki_dir = tmp_path / "Wiki"
+    wiki_dir.mkdir(parents=True, exist_ok=True)
+    log_file = wiki_dir / "log.md"
+    return log_file
+
+
+class TestLogToWiki:
+    """Tests for _log_to_wiki() method."""
+
+    def test_log_format_matches_spec(self, temp_results, temp_wiki_log):
+        """Log line format matches spec: ## [YYYY-MM-DD] waldo-trader | backtest | sweep — strategy: X, runs: N, best_sharpe: Y.YY, avg_trades: Z, status: OK/ALERT"""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        # Mock the WIKI_LOG_PATH to use temp_wiki_log
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 42},
+                {"status": "completed", "sharpe": 0.85, "num_trades": 35},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 2,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        # Read written log
+        assert temp_wiki_log.exists(), "Wiki log file was not created"
+        content = temp_wiki_log.read_text()
+        lines = content.strip().split("\n")
+
+        # First line should be the log entry
+        log_line = lines[0]
+
+        # Verify format: ## [YYYY-MM-DD] waldo-trader | backtest | sweep — ...
+        assert log_line.startswith("## ["), "Log line must start with '## ['"
+        assert "] waldo-trader | backtest | sweep —" in log_line, "Log line must contain category and separator"
+
+        # Verify all required fields are present
+        assert "strategy: mean_reversion" in log_line, "Strategy field missing"
+        assert "runs: 2" in log_line, "Runs field missing"
+        assert "best_sharpe:" in log_line, "best_sharpe field missing"
+        assert "avg_trades:" in log_line, "avg_trades field missing"
+        assert "status:" in log_line, "status field missing"
+
+        # Extract and verify date format
+        date_match = log_line[3:13]  # Extract [YYYY-MM-DD]
+        assert len(date_match) == 10, "Date must be YYYY-MM-DD format"
+        assert date_match.count("-") == 2, "Date must have exactly 2 hyphens"
+
+    def test_zero_completed_results_no_crash(self, temp_results, temp_wiki_log):
+        """With zero completed results, _log_to_wiki should not crash."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "crash", "sharpe": 0.0, "num_trades": 0},
+                {"status": "timeout", "sharpe": 0.0, "num_trades": 0},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 2,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            # Should not raise
+            loop._log_to_wiki(summary)
+
+        assert temp_wiki_log.exists(), "Wiki log file should be created even with zero completed results"
+        content = temp_wiki_log.read_text()
+
+        # Should have log entry with best_sharpe: 0.00
+        assert "best_sharpe: 0.00" in content or "best_sharpe: 0" in content, \
+            "Zero completed results should produce best_sharpe of 0"
+        assert "avg_trades: 0" in content, "Zero trades should be logged"
+
+    def test_empty_results_list_returns_early(self, temp_results, temp_wiki_log):
+        """With empty all_results, _log_to_wiki should return early without writing."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [],
+            "strategy": "mean_reversion",
+            "total_runs": 1,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        # File should not be created or should remain empty
+        if temp_wiki_log.exists():
+            content = temp_wiki_log.read_text()
+            assert content == "", "Empty results should not write to log"
+
+    def test_mixed_success_crash_shows_alert(self, temp_results, temp_wiki_log):
+        """With mixed success and crash statuses, status should be ALERT."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 42},
+                {"status": "crash", "error": "timeout", "num_trades": 0},
+                {"status": "completed", "sharpe": 0.95, "num_trades": 30},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 3,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        assert "status: ALERT" in content, "Mixed success/crash should show ALERT status"
+
+    def test_all_success_shows_ok(self, temp_results, temp_wiki_log):
+        """With all successful results, status should be OK."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 42},
+                {"status": "completed", "sharpe": 0.95, "num_trades": 30},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 2,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        assert "status: OK" in content, "All successful results should show OK status"
+
+    def test_best_sharpe_calculation(self, temp_results, temp_wiki_log):
+        """best_sharpe should be max of completed results (excluding crashes)."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 0.5, "num_trades": 10},
+                {"status": "completed", "sharpe": 2.15, "num_trades": 42},  # Best
+                {"status": "crash", "sharpe": 99.0, "num_trades": 0},  # Should be ignored
+                {"status": "completed", "sharpe": 1.5, "num_trades": 20},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 3,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        # Best should be 2.15, not the crash's 99.0
+        assert "best_sharpe: 2.15" in content, \
+            "best_sharpe should use only completed results (exclude crash with sharpe 99.0)"
+
+    def test_avg_trades_calculation(self, temp_results, temp_wiki_log):
+        """avg_trades should be mean of trades from non-crash/timeout/error results."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 40},
+                {"status": "completed", "sharpe": 0.95, "num_trades": 50},
+                {"status": "crash", "num_trades": 0},
+                {"status": "timeout", "num_trades": 0},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 3,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        # avg_trades filters out crash/timeout/error, so only considers completed
+        # (40 + 50) / 2 = 45
+        assert "avg_trades: 45" in content, \
+            "avg_trades should be 45 (average of 40 and 50)"
+
+    def test_wiki_path_not_existing_handled_gracefully(self, temp_results):
+        """If Wiki path doesn't exist, should handle gracefully (create parent dirs or warn)."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 42},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 1,
+        }
+
+        # Use a non-existent path
+        nonexistent_wiki_log = Path("/nonexistent/path/that/does/not/exist/log.md")
+
+        with patch("research_loop.WIKI_LOG_PATH", nonexistent_wiki_log):
+            # Should not crash, but may log a warning
+            loop._log_to_wiki(summary)
+            # If it crashes, the test fails; if it handles gracefully, it passes
+
+    def test_prepends_new_entry_to_existing_file(self, temp_results, temp_wiki_log):
+        """New log entry should be prepended to existing file (not appended)."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        # Create existing log with one entry
+        existing_entry = "## [2026-05-29] waldo-trader | backtest | sweep — strategy: momentum, runs: 5, best_sharpe: 1.50, avg_trades: 25, status: OK\n"
+        temp_wiki_log.write_text(existing_entry)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 2.0, "num_trades": 50},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 1,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        lines = content.strip().split("\n")
+
+        # New entry should be first
+        assert "mean_reversion" in lines[0], "New entry should be first line"
+        # Old entry should still exist
+        assert "momentum" in content, "Existing entry should be preserved"
+
+    def test_date_in_log_line_is_today(self, temp_results, temp_wiki_log):
+        """Log line date should be today's date."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 42},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 1,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        today = datetime.now().strftime("%Y-%m-%d")
+
+        assert f"## [{today}]" in content, f"Log line should contain today's date: {today}"
+
+    def test_per_candidate_mode_logging(self, temp_results, temp_wiki_log):
+        """Per-candidate mode should log with strategy='per_candidate_sweep'."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 42},
+            ],
+            "strategy": "per_candidate_sweep",  # Per-candidate mode
+            "total_runs": 1,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        assert "strategy: per_candidate_sweep" in content, \
+            "Per-candidate mode should log with correct strategy name"
+
+    def test_degenerate_status_counts_as_crash(self, temp_results, temp_wiki_log):
+        """Degenerate status should be counted as crash for determining ALERT."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.15, "num_trades": 42},
+                {"status": "degenerate", "sharpe": 0.0, "num_trades": 100},
+            ],
+            "strategy": "mean_reversion",
+            "total_runs": 2,
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        assert "status: ALERT" in content, "Degenerate results should trigger ALERT status"
