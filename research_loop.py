@@ -46,6 +46,23 @@ TSV_DIR = Path("results")
 BACKTEST_TIMEOUT_SECONDS = 180  # 3 minutes per backtest run
 DEFAULT_STRATEGY = "mean_reversion"
 
+# Keys actually consumed by _build_strategy_instance() per strategy family.
+# Variants whose changes dict has zero recognised keys silently collapse to
+# default parameters (identical hash to every other such variant).  Filtering
+# them out at load time surfaces the problem rather than hiding it.
+_RECOGNIZED_KEYS: Dict[str, set] = {
+    "mean_reversion": {
+        "rsi_oversold", "rsi_overbought", "bb_period", "bb_std",
+        "macd_fast", "macd_slow", "macd_signal",
+        "stop_loss_percent", "take_profit_percent",
+    },
+    "momentum": {
+        "fast_ma", "slow_ma", "momentum_period", "min_momentum",
+        "atr_period", "volume_sma_period", "exit_cooldown_days",
+        "stop_loss_percent",
+    },
+}
+
 
 # ======================= REAL BACKTEST ENGINE =======================
 # Uses the actual Backtester from backtest.py with yfinance historical data.
@@ -255,6 +272,90 @@ class ResearchLoop:
                 pass
         return 1.0  # Default baseline
 
+    def _load_champion_params(self) -> Optional[Dict]:
+        """Load the current champion's parameter dict for use as mutation base.
+
+        Returns the 'params' dict from current_champion.json, or None if the
+        file is missing or malformed.  Callers must handle None gracefully.
+        """
+        champion_file = self.output_dir / "current_champion.json"
+        if champion_file.exists():
+            try:
+                with open(champion_file) as f:
+                    data = json.load(f)
+                return data.get("params") or data.get("changes") or None
+            except Exception:
+                pass
+        return None
+
+    def _mutate_variant(
+        self,
+        variant: Dict,
+        iteration: int,
+        variant_idx: int,
+        champion_params: Optional[Dict],
+        mode: str,
+    ) -> Dict:
+        """Return a deep-copied variant with mutated numeric parameters.
+
+        Three modes implement an evolutionary parameter search:
+
+        preserve — return the base config unchanged.  Used as a stable
+            benchmark every 5th iteration so champion comparisons remain
+            anchored to a known reference point.
+
+        exploit — mutate ±15 % around the current champion's parameters.
+            Refines the best-known region of parameter space.
+
+        explore — mutate ±50 % around the static base variant.
+            Discovers new regions of parameter space that exploitation
+            cannot reach from the current champion.
+
+        Seed is deterministic from (variant name × iteration × idx) so runs
+        are reproducible and mutation diffs show up cleanly in audit logs.
+
+        Args:
+            variant:         Base variant dict loaded from variants/
+            iteration:       0-based iteration index within the run loop
+            variant_idx:     0-based position in the variants list
+            champion_params: Parameter dict from current_champion.json, or None
+            mode:            'preserve' | 'exploit' | 'explore'
+
+        Returns:
+            New variant dict with mutated 'changes' and a name suffixed by
+            the iteration index.
+        """
+        import copy
+        import random
+
+        mutated = copy.deepcopy(variant)
+        changes = mutated["changes"]
+
+        if mode != "preserve":
+            # exploit mutates around champion; explore mutates around base
+            base = (champion_params or changes) if mode == "exploit" else changes
+            scale = 0.15 if mode == "exploit" else 0.50
+
+            # Deterministic seed: unique per (variant, iteration, idx) triple
+            seed = hash(variant.get("name", "")) ^ (iteration * 31) ^ (variant_idx * 97)
+            rng = random.Random(seed & 0xFFFFFFFF)
+
+            for k, v in changes.items():
+                if isinstance(v, (int, float)):
+                    factor = 1.0 + rng.uniform(-scale, scale)
+                    # Use champion param for this key if available, else base changes value
+                    base_val = base.get(k, v)
+                    new_v = base_val * factor
+                    if isinstance(v, int):
+                        changes[k] = max(1, int(round(new_v)))
+                    else:
+                        # Clamp floats to at least 10 % of original to avoid degenerate configs
+                        changes[k] = max(abs(v) * 0.10, new_v)
+                # Non-numeric values (strings, bools) pass through unchanged
+
+        mutated["name"] = f"{variant.get('name', 'variant')}_{iteration}"
+        return mutated
+
     def _compute_trade_count_threshold(self) -> int:
         """
         Compute the trade count threshold from recent results.
@@ -348,6 +449,19 @@ class ResearchLoop:
 
                 # Filter to the requested strategy only
                 if config.get("strategy") != self.strategy_name:
+                    continue
+
+                # Skip variants whose changes keys are all unrecognised by the
+                # target strategy — they would silently collapse to default
+                # parameters and share a hash with every other such variant.
+                changes = config.get("changes", {})
+                recognized = _RECOGNIZED_KEYS.get(self.strategy_name, set())
+                if recognized and changes and not any(k in recognized for k in changes):
+                    print(
+                        f"  Skipping {variant_file.name}: no recognised parameter "
+                        f"keys for '{self.strategy_name}' "
+                        f"(got: {list(changes.keys())[:3]})"
+                    )
                     continue
 
                 config["_source_file"] = str(variant_file)
@@ -619,15 +733,33 @@ class ResearchLoop:
         keep_count = 0
         discard_count = 0
         crash_count = 0
-        
+
+        # Evolutionary search state — champion params updated mid-run when a
+        # result beats the current best, so exploit mutations home in on the
+        # winning region as the run progresses.
+        champion_params = self._load_champion_params()
+        live_champion_sharpe = self.champion_sharpe
+
         # Run iterations
         for i in range(self.runs):
-            print(f"\n--- Iteration {i+1}/{self.runs} ---")
-            
-            for variant in variants:
-                result = self._run_single_iteration(variant, i + 1)
+            # Determine mutation mode for this iteration:
+            #   preserve (every 5th): re-run base config as a stable benchmark
+            #   explore  (every 5th+1): large ±50% mutation from base — discovery
+            #   exploit  (remainder): small ±15% mutation from champion — refinement
+            if i % 5 == 0:
+                mode = "preserve"
+            elif i % 5 == 1:
+                mode = "explore"
+            else:
+                mode = "exploit"
+
+            print(f"\n--- Iteration {i+1}/{self.runs} [{mode}] ---")
+
+            for v_idx, variant in enumerate(variants):
+                mutated = self._mutate_variant(variant, i, v_idx, champion_params, mode)
+                result = self._run_single_iteration(mutated, i + 1)
                 all_results.append(result)
-                
+
                 # Update counts
                 if result["status"] == "keep":
                     keep_count += 1
@@ -635,7 +767,13 @@ class ResearchLoop:
                     discard_count += 1
                 else:
                     crash_count += 1
-                
+
+                # Update in-run champion for exploit mutations
+                result_sharpe = result.get("sharpe") or 0.0
+                if result_sharpe > live_champion_sharpe:
+                    live_champion_sharpe = result_sharpe
+                    champion_params = dict(mutated["changes"])
+
                 # Save JSON result
                 json_path = self._save_json_result(result)
                 print(f"    Saved: {json_path.name}")
@@ -773,6 +911,10 @@ class ResearchLoop:
         all_results: List[Dict] = []
         keep_count = discard_count = crash_count = 0
 
+        # Evolutionary search state shared across all symbols in this run
+        champion_params = self._load_champion_params()
+        live_champion_sharpe = self.champion_sharpe
+
         for symbol, regime in regimes.items():
             symbol_data = self.market_data.get(symbol)
             if symbol_data is None or (hasattr(symbol_data, "empty") and symbol_data.empty):
@@ -785,8 +927,16 @@ class ResearchLoop:
             print(f"\n── {symbol} [{regime} → {family}] ──")
 
             for i in range(self.runs):
-                for variant in variants:
-                    result = self._run_backtest_for_symbol(symbol, symbol_data, variant, i + 1)
+                if i % 5 == 0:
+                    mode = "preserve"
+                elif i % 5 == 1:
+                    mode = "explore"
+                else:
+                    mode = "exploit"
+
+                for v_idx, variant in enumerate(variants):
+                    mutated = self._mutate_variant(variant, i, v_idx, champion_params, mode)
+                    result = self._run_backtest_for_symbol(symbol, symbol_data, mutated, i + 1)
                     all_results.append(result)
 
                     if result["status"] == "keep":
@@ -796,9 +946,15 @@ class ResearchLoop:
                     else:
                         crash_count += 1
 
+                    # Update in-run champion
+                    result_sharpe = result.get("sharpe") or 0.0
+                    if result_sharpe > live_champion_sharpe:
+                        live_champion_sharpe = result_sharpe
+                        champion_params = dict(mutated["changes"])
+
                     sharpe_str = f"{result.get('sharpe', 0):.3f}" if result["status"] not in ("crash", "timeout") else "n/a"
                     print(
-                        f"  [{symbol}] {variant.get('name', '?')} iter={i+1} "
+                        f"  [{symbol}] {mutated.get('name', '?')} iter={i+1} [{mode}] "
                         f"Sharpe={sharpe_str} status={result['status']}"
                     )
                     self._save_json_result(result)

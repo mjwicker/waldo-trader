@@ -302,12 +302,18 @@ def test_momentum_runs_diverse_variants_not_frozen(temp_results, monkeypatch):
     all_results = summary["all_results"]
     param_hashes = set(r.get("params_hash") for r in all_results if r.get("params_hash"))
 
-    # Verify we're testing multiple distinct parameter combinations
-    # (not frozen at a single default)
-    assert len(param_hashes) >= 4, \
-        f"Expected at least 4 distinct parameter combinations across runs, " \
-        f"got {len(param_hashes)}: {param_hashes}. " \
-        f"This suggests variants are collapsing to the same default parameters."
+    # Count distinct variants loaded (after unrecognised-key filtering)
+    n_variants = summary["variants_tested"]
+
+    # With mutation enabled, each iteration produces a different hash for each
+    # variant.  With runs=2 (iteration 0=preserve, 1=explore), we expect at
+    # minimum n_variants distinct hashes from the explore pass alone — more
+    # than the old ">= 4" floor that merely confirmed the pre-mutation bug fix.
+    assert len(param_hashes) >= n_variants, (
+        f"Expected at least {n_variants} distinct parameter hashes (one per "
+        f"variant after mutation), got {len(param_hashes)}: {param_hashes}. "
+        f"Mutation may not be producing diverse outputs across iterations."
+    )
 
     # Spot-check: all results should have variants loaded
     assert len(all_results) > 0, "Expected results from momentum run"

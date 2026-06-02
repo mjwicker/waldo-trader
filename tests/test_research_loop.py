@@ -39,10 +39,22 @@ def _make_good_df(n=40, start_price=100.0):
 
 
 def test_load_variants_discovers_real_json_variants(temp_results):
-    """_load_variants discovers real variants in strategies/variants/."""
+    """_load_variants discovers real variants in strategies/variants/.
+
+    Note: the unrecognised-key filter introduced alongside the mutation fix
+    skips 7 of the 8 mean_reversion variant files (allocation_*, metric_*,
+    research_*, strategy_* files whose changes keys are not consumed by
+    _build_strategy_instance).  Only parameter_v1_rsi_25.json currently passes
+    for mean_reversion.  The assertion is ">= 1" to document this state; the
+    right follow-up is adding more variant JSON files with valid keys.
+    """
     loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
     variants = loop._load_variants()
-    assert len(variants) >= 4
+    assert len(variants) >= 1, (
+        "Expected at least 1 mean_reversion variant with recognised keys. "
+        "If this fails, parameter_v1_rsi_25.json may have been removed or its "
+        "changes keys changed."
+    )
     assert any(v.get("_source_file", "").endswith(".json") for v in variants)
     assert any(v.get("strategy") == "mean_reversion" for v in variants)
 
