@@ -121,7 +121,10 @@ def test_metrics_calculated_on_trades():
     assert metrics.win_rate > 60.0
     assert metrics.profit_factor > 1.0
     assert metrics.total_return > 0
-    assert metrics.final_capital == 10500.0
+    # final_capital now comes from equity_curve[-1] (10450.0), not current_capital
+    # (10500.0).  The equity curve is the authoritative portfolio value; cash-only
+    # current_capital diverges when positions are still open.
+    assert metrics.final_capital == 10450.0
 
 
 def test_strategy_interface_contract_mean_reversion():
@@ -246,3 +249,81 @@ def test_backtester_slow_full_metrics():
     assert "sharpe_ratio" in metrics
     assert "max_drawdown" in metrics
     assert isinstance(metrics["total_return"], (int, float))
+
+
+def test_momentum_backtest_never_wipes_capital():
+    """Regression: momentum strategy must not produce -100% total_return.
+
+    The lookahead-price bug caused equity = current_capital + unrealized_pl
+    to collapse to ~0 when positions were marked at the frozen final price
+    rather than the current bar price.  The end-of-series liquidation fix
+    and the per-bar pricing fix together ensure capital is preserved.
+    """
+    # Uptrend then brief flat — gives momentum a clean entry signal
+    prices = [100.0 + i * 1.2 for i in range(60)]
+    timestamps = [datetime(2024, 1, 1) + timedelta(days=i) for i in range(60)]
+    data = {"SPY": {"prices": prices, "volumes": [1_000_000] * 60,
+                    "timestamps": timestamps}}
+
+    strat = MomentumStrategy({"fast_ma": 5, "slow_ma": 20})
+    bt = Backtester(strat, dry_run=True, initial_capital=100_000.0)
+    result = bt.run(data)
+    metrics = result["metrics"]
+
+    total_return = metrics["total_return"]
+    assert total_return > -100, (
+        f"Momentum wiped capital: total_return={total_return:.2f}%. "
+        f"This is the lookahead-price / cash-only return bug."
+    )
+    assert min(result["equity_curve"]) > 0, (
+        "Equity curve hit zero — capital was fully wiped mid-run."
+    )
+    import math
+    sharpe = metrics.get("sharpe_ratio", 0.0)
+    assert math.isfinite(sharpe), f"Sharpe ratio is not finite: {sharpe}"
+
+
+def test_total_return_includes_open_position_value():
+    """Regression: total_return must reflect position value, not just cash.
+
+    Before the fix, total_return = (current_capital - initial) / initial where
+    current_capital is cash-only.  A strategy that deploys 90% of capital into
+    a break-even position would report -90% even though no money was lost.
+    After the fix, end-of-series liquidation realizes positions into cash and
+    total_return is computed from the true final equity.
+    """
+    # One buy at bar 5; price stays flat afterwards — position should be
+    # closed at entry price at end of series (break-even, ~0% return).
+    prices = [100.0] * 30
+    timestamps = [datetime(2024, 1, 1) + timedelta(days=i) for i in range(30)]
+    data = {"FLAT": {"prices": prices, "volumes": [1_000_000] * 30,
+                     "timestamps": timestamps}}
+
+    class SingleBuyStrategy(BaseStrategy):
+        """Emits one buy signal at bar 5, never sells."""
+        def __init__(self):
+            super().__init__("SingleBuy", {})
+            self._bar = 0
+
+        def generate_signals(self, market_data):
+            self._bar += 1
+            if self._bar == 5:
+                return [TradeSignal(
+                    symbol="FLAT", action="buy", quantity=0.0,
+                    price=100.0, reason="test buy",
+                    timestamp=datetime(2024, 1, 5),
+                )]
+            return []
+
+    strat = SingleBuyStrategy()
+    bt = Backtester(strat, dry_run=True, initial_capital=10_000.0)
+    result = bt.run(data)
+    total_return = result["metrics"]["total_return"]
+
+    # Position was bought and closed at the same price (100.0): ~0% return.
+    # Before fix: total_return ≈ -80% because 80% of capital was deployed
+    # and current_capital reflected only the 20% cash reserve.
+    assert total_return > -10, (
+        f"total_return={total_return:.2f}% for a break-even position. "
+        f"Expected near 0%. This is the cash-only total_return bug."
+    )

@@ -184,12 +184,18 @@ class Backtester:
         """Calculate performance metrics from the backtest run."""
         metrics = BacktestMetrics()
         metrics.initial_capital = self.initial_capital
-        metrics.final_capital = self.current_capital
+        # Use the final equity curve value as the definitive portfolio value.
+        # current_capital is cash-only; equity_curve[-1] includes realized P&L
+        # from the end-of-series liquidation step, so they are equal here.
+        # Using equity_curve[-1] is the correct fallback even in edge cases
+        # where liquidation did not run (e.g. empty position set).
+        final_equity = self.equity_curve[-1] if self.equity_curve else self.current_capital
+        metrics.final_capital = final_equity
 
         # Total return
         if self.initial_capital > 0:
             metrics.total_return = (
-                (self.current_capital - self.initial_capital) / self.initial_capital
+                (final_equity - self.initial_capital) / self.initial_capital
             ) * 100  # as percentage
 
         # Calculate equity returns for Sharpe and drawdown
@@ -396,10 +402,6 @@ class Backtester:
                 )
             ]
 
-        # Create a dict of current prices for the strategy
-        current_prices = {symbol: data["prices"][-1] if data.get("prices") else 0
-                          for symbol, data in historical_data.items()}
-
         # Iterate through time bars
         for i, timestamp in enumerate(all_timestamps):
             # Build market data for this timestep
@@ -452,16 +454,46 @@ class Backtester:
                 sym: pos.quantity for sym, pos in self.positions.items()
             }
 
-            # Update equity with current prices
+            # Update equity using the current bar's price (not a frozen final price).
+            # Using the final-bar price for all bars is a lookahead bug: positions
+            # entered above the terminal price produce permanently negative unrealized
+            # P&L, collapsing equity to ~0 even when the portfolio holds real value.
             unrealized_pl = 0.0
             for symbol, position in self.positions.items():
-                if symbol in current_prices:
-                    current_price = current_prices[symbol]
-                    unrealized_pl += position.quantity * (current_price - position.entry_price)
+                sym_prices = historical_data.get(symbol, {}).get("prices", [])
+                current_price = sym_prices[i] if i < len(sym_prices) else 0.0
+                unrealized_pl += position.quantity * (current_price - position.entry_price)
 
             equity = self.current_capital + unrealized_pl
             self.equity_curve.append(equity)
             self.timestamps.append(timestamp)
+
+        # Force-liquidate any positions still open at the end of the series.
+        # This converts unrealized P&L into realized cash so that total_return
+        # and final_capital reflect the true portfolio value rather than just
+        # the cash balance.  Strategies like momentum that rarely sell can
+        # otherwise show -100% simply because all capital is deployed.
+        final_timestamp = self.timestamps[-1] if self.timestamps else datetime.now()
+        for symbol, position in list(self.positions.items()):
+            sym_prices = historical_data.get(symbol, {}).get("prices", [])
+            final_price = sym_prices[-1] if sym_prices else position.entry_price
+            proceeds = position.quantity * final_price
+            pnl = proceeds - (position.quantity * position.entry_price)
+            self.current_capital += proceeds
+            self.trade_pnls.append(pnl)
+            self.trades.append(Trade(
+                symbol=symbol,
+                action="sell",
+                quantity=position.quantity,
+                price=final_price,
+                timestamp=final_timestamp,
+                pnl=pnl,
+                reason="end-of-series liquidation",
+            ))
+            del self.positions[symbol]
+        # Rewrite the final equity point to match the now-realized cash balance
+        if self.equity_curve:
+            self.equity_curve[-1] = self.current_capital
 
         # Calculate final metrics
         metrics = self._calculate_metrics()
