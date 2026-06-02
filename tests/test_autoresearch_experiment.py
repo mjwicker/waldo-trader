@@ -164,7 +164,7 @@ class TestCLIParsing:
         """Running with no args should succeed (uses defaults)."""
         # This tests that argparse accepts zero arguments
         result = subprocess.run(
-            ["python", str(_REPO_ROOT / "autoresearch" / "run_backtest_experiment.py"), "--help"],
+            [sys.executable, str(_REPO_ROOT / "autoresearch" / "run_backtest_experiment.py"), "--help"],
             cwd=str(_REPO_ROOT),
             capture_output=True,
             text=True,
@@ -176,7 +176,7 @@ class TestCLIParsing:
     def test_cli_strategy_momentum(self):
         """CLI should accept --strategy momentum."""
         result = subprocess.run(
-            ["python", "-c",
+            [sys.executable, "-c",
              "import sys; sys.path.insert(0, 'autoresearch'); "
              "from run_backtest_experiment import _default_config; "
              "print(_default_config('momentum')['strategy'])"],
@@ -190,7 +190,7 @@ class TestCLIParsing:
     def test_cli_strategy_mean_reversion(self):
         """CLI should accept --strategy mean_reversion."""
         result = subprocess.run(
-            ["python", "-c",
+            [sys.executable, "-c",
              "import sys; sys.path.insert(0, 'autoresearch'); "
              "from run_backtest_experiment import _default_config; "
              "print(_default_config('mean_reversion')['strategy'])"],
@@ -205,7 +205,7 @@ class TestCLIParsing:
         """--runs should accept an integer."""
         # Test that argparse parses --runs as int
         result = subprocess.run(
-            ["python", "-c",
+            [sys.executable, "-c",
              "import argparse; "
              "parser = argparse.ArgumentParser(); "
              "parser.add_argument('--runs', type=int, default=30); "
