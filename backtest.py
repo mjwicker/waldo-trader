@@ -8,16 +8,15 @@ Supports dry_run=True (static data) and dry_run=False (Alpaca paper API).
 
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
-from dataclasses import dataclass, field
-from collections import defaultdict
+from dataclasses import dataclass
 import numpy as np
-import pandas as pd
-import pandas_ta as ta
 import argparse
-import json
 
 from strategies.base import BaseStrategy, TradeSignal
 from alpaca_client import AlpacaPaperClient
+from logging_utils import WaldoTraderLogger
+
+logger = WaldoTraderLogger("backtest")
 
 
 @dataclass
@@ -140,10 +139,8 @@ class Backtester:
         if not self.alpaca_client or not self.alpaca_client.client:
             raise RuntimeError("Alpaca client not connected. Cannot fetch live data.")
 
-        from alpaca.data.requests import CryptoBarRequest, StockBarRequest
-        from alpaca.data.historical import CryptoDataClient, StockDataClient
+        from alpaca.data.historical import StockDataClient
         from alpaca.trading.requests import GetBarsARRequest
-        from datetime import datetime, timedelta
 
         result = {}
 
@@ -209,7 +206,17 @@ class Backtester:
                 mean_return = np.mean(returns)
                 std_return = np.std(returns)
                 if std_return > 0:
-                    metrics.sharpe_ratio = (mean_return / std_return) * np.sqrt(252)
+                    raw_sharpe = (mean_return / std_return) * np.sqrt(252)
+                    # Clamp Sharpe to 50 to prevent inflation from near-zero stdev
+                    # (e.g., when equity_curve has near-constant values)
+                    if raw_sharpe > 50:
+                        logger.warn(
+                            f"Sharpe ratio {raw_sharpe:.2f} exceeds sanity cap of 50 "
+                            f"(likely near-zero return stdev). Clamping to 50."
+                        )
+                        metrics.sharpe_ratio = 50.0
+                    else:
+                        metrics.sharpe_ratio = raw_sharpe
 
                 # Max Drawdown
                 cumulative = equity_series / equity_series[0]
@@ -340,13 +347,8 @@ class Backtester:
 
     def _update_equity(self, current_time: datetime):
         """Update equity curve with current portfolio value."""
-        # Calculate unrealized P&L
-        unrealized_pl = 0.0
-        for symbol, position in self.positions.items():
-            # For backtesting, we use the last known price
-            # This is handled in the run loop
-            pass
-
+        # Calculate unrealized P&L from current positions
+        # (This method is currently unused; equity is updated directly in run())
         equity = self.current_capital
         self.equity_curve.append(equity)
         self.timestamps.append(current_time)
@@ -665,7 +667,7 @@ def main():
     print("="*60)
 
     metrics = result["metrics"]
-    print(f"\n📊 Performance Metrics:")
+    print("\n📊 Performance Metrics:")
     print(f"   Initial Capital:    ${metrics['initial_capital']:,.2f}")
     print(f"   Final Capital:      ${metrics['final_capital']:,.2f}")
     print(f"   Total Return:       {metrics['total_return']:.2f}%")
@@ -675,7 +677,7 @@ def main():
     print(f"   Profit Factor:      {metrics['profit_factor']:.2f}")
     print(f"   Avg Trade Duration: {metrics['avg_trade_duration_seconds']:.1f} seconds")
 
-    print(f"\n📈 Trade Statistics:")
+    print("\n📈 Trade Statistics:")
     print(f"   Total Trades:       {metrics['total_trades']}")
     print(f"   Winning Trades:     {metrics['winning_trades']}")
     print(f"   Losing Trades:      {metrics['losing_trades']}")
