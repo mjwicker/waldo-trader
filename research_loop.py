@@ -16,11 +16,10 @@ Usage:
 import argparse
 import hashlib
 import json
-import signal
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,9 +32,7 @@ WIKI_LOG_PATH = Path.home() / "Documents" / "Waldo" / "Wiki" / "log.md"
 
 # Local imports
 from prepare import (
-    SIMULATED_CAPITAL, CHAMPION_ALLOCATION,
-    calculate_metrics, calculate_composite_score,
-    download_data, GROWTH_TICKERS, STABLE_TICKERS
+    SIMULATED_CAPITAL, download_data, GROWTH_TICKERS, STABLE_TICKERS
 )
 from regime_classifier import classify_candidates, strategy_family_for_regime
 
@@ -781,7 +778,7 @@ class ResearchLoop:
         # Save TSV summary
         tsv_path = self._save_tsv_result(all_results)
         print(f"\n{'='*60}")
-        print(f"Research loop complete!")
+        print("Research loop complete!")
         print(f"Results saved to: {tsv_path}")
         print(f"Summary: {keep_count} keep, {discard_count} discard, {crash_count} crash")
         
@@ -1082,6 +1079,69 @@ class ResearchLoop:
             print(f"Warning: Could not write to Wiki/log.md: {e}")
 
 
+# ======================= CRON INSTALLER =======================
+
+_CRON_TAG = "# waldo-trader autoresearch"
+_CRON_WRAPPER = Path(__file__).parent / "run_loop_cron.sh"
+
+
+def _install_cron() -> int:
+    """
+    Install (or replace) the daily cron entry for the autoresearch loop.
+
+    Schedule: 09:30 America/New_York on weekdays (Mon–Fri).
+    Cron itself has no timezone awareness, so we set TZ in the entry.
+    The entry is tagged with _CRON_TAG so it can be replaced idempotently.
+    Returns 0 on success, 1 on error.
+    """
+    import subprocess
+
+    repo_dir = Path(__file__).parent.resolve()
+    log_dir = repo_dir / "logs"
+    log_dir.mkdir(exist_ok=True)
+
+    # Build the cron line.
+    # TZ= sets the clock used by cron for *this entry* on systems that support
+    # per-entry TZ (vixie-cron / fcron / systemd-cron all do).
+    # The wrapper handles locking to prevent overlapping runs.
+    wrapper = str(_CRON_WRAPPER)
+    cron_line = (
+        f"TZ=America/New_York 30 9 * * 1-5 {wrapper} {_CRON_TAG}"
+    )
+
+    # Read existing crontab (may be empty)
+    result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    existing_lines: list[str]
+    if result.returncode == 0:
+        existing_lines = result.stdout.splitlines()
+    else:
+        # No crontab yet — start fresh
+        existing_lines = []
+
+    # Remove any previous waldo-trader entry
+    filtered = [ln for ln in existing_lines if _CRON_TAG not in ln]
+
+    # Append new entry
+    filtered.append(cron_line)
+    new_crontab = "\n".join(filtered) + "\n"
+
+    install = subprocess.run(
+        ["crontab", "-"],
+        input=new_crontab,
+        capture_output=True,
+        text=True,
+    )
+    if install.returncode != 0:
+        print(f"ERROR: crontab install failed: {install.stderr.strip()}")
+        return 1
+
+    print("Cron entry installed:")
+    print(f"  {cron_line}")
+    print(f"  Logs → {log_dir}/cron_loop_YYYYMMDD.log")
+    print("Verify with:  crontab -l")
+    return 0
+
+
 # ======================= CLI INTERFACE =======================
 
 def main():
@@ -1134,7 +1194,22 @@ Examples:
         )
     )
 
+    parser.add_argument(
+        "--install-cron",
+        action="store_true",
+        dest="install_cron",
+        help=(
+            "Install (or update) the daily cron entry that fires this loop at 09:30 "
+            "America/New_York.  Writes logs to logs/cron_loop_YYYYMMDD.log.  "
+            "Idempotent — safe to run multiple times."
+        )
+    )
+
     args = parser.parse_args()
+
+    # --install-cron: wire the daily scheduled trigger and exit
+    if args.install_cron:
+        return _install_cron()
 
     # Quick mode adjustments
     runs = 3 if args.quick else args.runs
@@ -1151,12 +1226,12 @@ Examples:
             summary = loop.run_per_candidate()
         else:
             summary = loop.run()
-        
-        print(f"\nFinal Summary:")
+
+        print("\nFinal Summary:")
         print(f"  Strategy: {summary['strategy']}")
         print(f"  Total Runs: {summary['total_runs']}")
         print(f"  Kept: {summary['keep_count']}, Discarded: {summary['discard_count']}, Crashed: {summary['crash_count']}")
-        
+
         return 0
     except KeyboardInterrupt:
         print("\n\nResearch loop interrupted by user")
