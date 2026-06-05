@@ -4,6 +4,9 @@ Backtesting Engine for WaldoTrader
 
 Simulates a portfolio using historical price data and a strategy.
 Supports dry_run=True (static data) and dry_run=False (Alpaca paper API).
+
+NOTE: pandas-ta archives July 1, 2026. Current code uses pure-pandas indicators; future
+migration target: pandas-ta-classic (MIT, 200+ indicators, optional TA-Lib acceleration).
 """
 
 from datetime import datetime, timedelta
