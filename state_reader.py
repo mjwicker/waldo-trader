@@ -97,9 +97,11 @@ def generate_state_summary() -> Dict[str, Any]:
     # Add notes based on state
     if alpaca_state.get("status") == "success":
         portfolio_value = alpaca_state["account"].get("portfolio_value", 0)
-        cash = alpaca_state["account"].get("cash", 0)
+        settled_cash = alpaca_state["account"].get("buying_power", 0)
+        total_cash = alpaca_state["account"].get("cash", 0)
         summary["notes"].append(f"Portfolio value: ${portfolio_value:,.2f}")
-        summary["notes"].append(f"Cash available: ${cash:,.2f}")
+        summary["notes"].append(f"Settled cash (deployable): ${settled_cash:,.2f}")
+        summary["notes"].append(f"Total cash (incl. unsettled): ${total_cash:,.2f}")
     
     if log_summary["total_experiments_count"] > 0:
         summary["notes"].append(f"Recent experiments: {log_summary['total_experiments_count']}")
