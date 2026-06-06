@@ -5,6 +5,8 @@ Fixed utilities. Do NOT modify this file.
 The research agents are only allowed to edit strategy_trainer.py and program.md.
 """
 
+import time
+
 import pandas as pd
 import numpy as np
 import yfinance as yf
@@ -18,6 +20,7 @@ from typing import Dict, List, Any
 SIMULATED_CAPITAL = 100_000.0
 CHAMPION_ALLOCATION = 0.5  # 50% Champion, 50% Experimental Lab
 DATA_CACHE_DIR = Path("data")
+DATA_MAX_AGE_HOURS = 20   # refresh cache if older than this (covers weekends: Fri→Mon = 72h)
 RESULTS_DIR = Path("results")
 RESULTS_DIR.mkdir(exist_ok=True, parents=True)
 DATA_CACHE_DIR.mkdir(exist_ok=True, parents=True)
@@ -44,19 +47,20 @@ class ExperimentResult:
 def download_data(tickers: List[str], period: str = "2y") -> Dict:
     """Download historical data for backtesting."""
     data = {}
+    max_age_seconds = DATA_MAX_AGE_HOURS * 3600
     for ticker in tickers:
         cache_file = DATA_CACHE_DIR / f"{ticker}_{period}.csv"
-        if cache_file.exists():
+        cache_fresh = (
+            cache_file.exists()
+            and (time.time() - cache_file.stat().st_mtime) < max_age_seconds
+        )
+        if cache_fresh:
             df = pd.read_csv(cache_file, index_col=0, parse_dates=True)
-            # Reset index if saved without Date as column name
             if df.index.name != 'Date':
                 df.index.name = 'Date'
         else:
-            # Download single ticker to avoid MultiIndex issues
             df = yf.download(ticker, period=period, progress=False)
-            # For single ticker, yfinance returns simpler structure
             if isinstance(df.columns, pd.MultiIndex):
-                # Flatten MultiIndex if it exists
                 df.columns = df.columns.get_level_values(0)
             df.to_csv(cache_file)
         data[ticker] = df

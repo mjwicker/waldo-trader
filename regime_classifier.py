@@ -27,8 +27,10 @@ classify_candidates(market_data: Dict[str, DataFrame]) -> Dict[str, str]
 
 from __future__ import annotations
 
+import json
 import math
-from typing import Dict, List
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -43,6 +45,12 @@ ADX_TREND_THRESHOLD = 25.0   # above this → trending
 HURST_TREND_THRESHOLD = 0.55  # above this → trending
 HURST_RANGE_THRESHOLD = 0.45  # below this → ranging (between is ambiguous)
 AUTOCORR_LAG = 1               # lag for return autocorrelation
+
+# ── volatility override constants ──────────────────────────────────────────
+BASELINE_WINDOW = 20              # trading days for rolling baseline + σ
+VOLATILITY_TRIGGER_SIGMA = 2.0    # σ multiples required to fire momentum override
+MOMENTUM_EXIT_RETRACEMENT = 0.10  # fraction of move to give back before exiting
+STATE_FILE = Path(__file__).parent / "data" / "regime_state.json"
 
 
 # ── Hurst exponent (R/S analysis) ─────────────────────────────────────────
@@ -163,6 +171,146 @@ def _return_autocorr(prices: List[float], lag: int = AUTOCORR_LAG) -> float | No
     return float(series.autocorr(lag=lag))
 
 
+# ── Per-symbol momentum override state ────────────────────────────────────
+
+class RegimeStateStore:
+    """
+    Persists per-symbol volatility-override state across cron invocations.
+
+    Written to data/regime_state.json after every classify_candidates() call.
+    Each entry tracks whether a momentum trigger is active, the baseline price
+    at trigger time, the direction ("up"/"down"), and the peak price reached
+    since trigger.
+    """
+
+    def __init__(self, path: Path = STATE_FILE):
+        self.path = path
+        self._data: Dict[str, Dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if self.path.exists():
+            try:
+                with open(self.path) as f:
+                    self._data = json.load(f)
+            except Exception:
+                self._data = {}
+
+    def save(self) -> None:
+        self.path.parent.mkdir(exist_ok=True, parents=True)
+        with open(self.path, "w") as f:
+            json.dump(self._data, f, indent=2)
+
+    def get(self, symbol: str) -> Dict:
+        return self._data.get(symbol, {})
+
+    def set(self, symbol: str, entry: Dict) -> None:
+        self._data[symbol] = entry
+
+    def clear(self, symbol: str) -> None:
+        self._data.pop(symbol, None)
+
+
+# ── Volatility override helpers ────────────────────────────────────────────
+
+def _compute_baseline_and_sigma(prices: List[float]) -> Tuple[float, float]:
+    """
+    Median price and daily-return σ over the last BASELINE_WINDOW bars.
+
+    Returns (baseline_price, sigma_as_fraction_of_price).
+    Excludes the current bar so today's spike doesn't contaminate the reference.
+    """
+    window = prices[-BASELINE_WINDOW:]
+    baseline = float(np.median(window))
+    log_returns = np.diff(np.log(np.array(window, dtype=float)))
+    sigma = float(np.std(log_returns, ddof=1)) if len(log_returns) >= 2 else 0.0
+    return baseline, sigma
+
+
+def apply_volatility_override(
+    symbol: str,
+    prices: List[float],
+    state_store: RegimeStateStore,
+) -> Optional[str]:
+    """
+    Check for a volatility-triggered momentum override.
+
+    Returns "trending" when an active override is in force, or None to let
+    classify_regime() decide normally.
+
+    Trigger:  |today's return| >= VOLATILITY_TRIGGER_SIGMA × rolling σ
+    Exit:     price gives back MOMENTUM_EXIT_RETRACEMENT of the total move
+              above the baseline at trigger time.
+
+              For an upward event:
+                move = peak_since_trigger - baseline_at_trigger
+                exit when price < baseline_at_trigger + move × (1 - 0.10)
+
+              For a downward event:
+                move = baseline_at_trigger - trough_since_trigger
+                exit when price > baseline_at_trigger - move × (1 - 0.10)
+
+    After exiting, a new trigger on the same bar is still evaluated — a big
+    reversal candle can exit one regime and enter the opposite in one step.
+    """
+    if len(prices) < BASELINE_WINDOW + 2:
+        return None
+
+    # Baseline computed from all-but-last bar so the triggering move itself
+    # is not included in the reference σ.
+    baseline, sigma = _compute_baseline_and_sigma(prices[:-1])
+    if sigma == 0:
+        return None
+
+    current_price = prices[-1]
+    daily_return = (prices[-1] - prices[-2]) / prices[-2]
+
+    entry = state_store.get(symbol)
+
+    # ── Active override: update peak, then check exit ─────────────────────
+    if entry.get("triggered"):
+        direction = entry["direction"]
+        baseline_at_trigger = entry["baseline_at_trigger"]
+        peak = entry["peak_since_trigger"]
+
+        peak = max(peak, current_price) if direction == "up" else min(peak, current_price)
+        entry["peak_since_trigger"] = peak
+
+        if direction == "up":
+            move = peak - baseline_at_trigger
+            exit_price = (
+                baseline_at_trigger + move * (1 - MOMENTUM_EXIT_RETRACEMENT)
+                if move > 0 else baseline_at_trigger
+            )
+            should_exit = current_price < exit_price
+        else:
+            move = baseline_at_trigger - peak
+            exit_price = (
+                baseline_at_trigger - move * (1 - MOMENTUM_EXIT_RETRACEMENT)
+                if move > 0 else baseline_at_trigger
+            )
+            should_exit = current_price > exit_price
+
+        if not should_exit:
+            state_store.set(symbol, entry)
+            return "trending"
+
+        state_store.clear(symbol)
+        # Fall through: check whether today's bar independently fires a new trigger.
+
+    # ── No active override: check for a fresh trigger ─────────────────────
+    if abs(daily_return) >= VOLATILITY_TRIGGER_SIGMA * sigma:
+        state_store.set(symbol, {
+            "triggered": True,
+            "direction": "up" if daily_return > 0 else "down",
+            "baseline_at_trigger": baseline,
+            "peak_since_trigger": current_price,
+        })
+        return "trending"
+
+    return None
+
+
 # ── Public API ─────────────────────────────────────────────────────────────
 
 def classify_regime(
@@ -232,18 +380,33 @@ def classify_regime(
 
 def classify_candidates(
     market_data: Dict[str, pd.DataFrame],
+    state_store: Optional[RegimeStateStore] = None,
 ) -> Dict[str, str]:
     """
     Run regime classification across every symbol in market_data.
 
     Parameters
     ----------
-    market_data : dict  {symbol: DataFrame}  as returned by prepare.download_data()
+    market_data  : dict  {symbol: DataFrame}  as returned by prepare.download_data()
+    state_store  : RegimeStateStore, optional.  Loads from / saves to
+                   data/regime_state.json by default.  Pass an explicit store
+                   (e.g. with a custom path or in-memory dict) in tests.
 
     Returns
     -------
     dict  {symbol: "trending" | "ranging"}
+
+    Classification order
+    --------------------
+    1. Volatility override — if today's return is ≥ 2 σ, or an active momentum
+       event has not yet given back 10 % of its move, the symbol is "trending"
+       regardless of price-history metrics.
+    2. Price-history classifier (Hurst + ADX + autocorrelation) — used when no
+       override is active.
     """
+    if state_store is None:
+        state_store = RegimeStateStore()
+
     regimes: Dict[str, str] = {}
 
     for symbol, df in market_data.items():
@@ -266,8 +429,13 @@ def classify_candidates(
             highs = highs[-min_len:]
             lows = lows[-min_len:]
 
-        regimes[symbol] = classify_regime(prices, highs, lows)
+        override = apply_volatility_override(symbol, prices, state_store)
+        if override is not None:
+            regimes[symbol] = override
+        else:
+            regimes[symbol] = classify_regime(prices, highs, lows)
 
+    state_store.save()
     return regimes
 
 

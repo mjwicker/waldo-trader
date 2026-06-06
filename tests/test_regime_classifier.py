@@ -13,6 +13,12 @@ from regime_classifier import (
     _hurst_exponent,
     _return_autocorr,
     _adx,
+    RegimeStateStore,
+    apply_volatility_override,
+    _compute_baseline_and_sigma,
+    BASELINE_WINDOW,
+    VOLATILITY_TRIGGER_SIGMA,
+    MOMENTUM_EXIT_RETRACEMENT,
 )
 
 
@@ -344,3 +350,181 @@ def test_classify_and_route_workflow():
     assert "MEANREV_STOCK" in families
     assert families["MOMENTUM_STOCK"] in ("momentum", "mean_reversion")
     assert families["MEANREV_STOCK"] in ("momentum", "mean_reversion")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# RegimeStateStore tests
+# ════════════════════════════════════════════════════════════════════════════
+
+def make_in_memory_store() -> RegimeStateStore:
+    """Return a RegimeStateStore isolated to a temp file; save() is a no-op."""
+    import tempfile
+    from pathlib import Path
+    tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+    tmp.write(b"{}")
+    tmp.close()
+    store = RegimeStateStore(path=Path(tmp.name))
+    store.save = lambda: None  # tests never touch disk
+    return store
+
+
+def test_regime_state_store_get_missing():
+    store = make_in_memory_store()
+    assert store.get("NVDA") == {}
+
+
+def test_regime_state_store_set_get():
+    store = make_in_memory_store()
+    store.set("NVDA", {"triggered": True, "direction": "up"})
+    assert store.get("NVDA")["triggered"] is True
+    assert store.get("NVDA")["direction"] == "up"
+
+
+def test_regime_state_store_clear():
+    store = make_in_memory_store()
+    store.set("NVDA", {"triggered": True})
+    store.clear("NVDA")
+    assert store.get("NVDA") == {}
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# _compute_baseline_and_sigma tests
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_compute_baseline_and_sigma_stable():
+    """Stable prices → small σ and baseline near the price level."""
+    prices = [100.0] * (BASELINE_WINDOW + 5)
+    baseline, sigma = _compute_baseline_and_sigma(prices)
+    assert abs(baseline - 100.0) < 0.01
+    assert sigma == 0.0  # no returns variation
+
+
+def test_compute_baseline_and_sigma_volatile():
+    """Oscillating prices → non-zero σ."""
+    prices = [100.0 + (5 if i % 2 == 0 else -5) for i in range(BASELINE_WINDOW + 5)]
+    baseline, sigma = _compute_baseline_and_sigma(prices)
+    assert sigma > 0.0
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# apply_volatility_override tests
+# ════════════════════════════════════════════════════════════════════════════
+
+def _stable_prices(n=40, base=100.0):
+    """
+    Prices with small random noise (~0.5% daily σ).
+    No single bar moves more than ~1.5%, well below the 2σ trigger threshold.
+    """
+    np.random.seed(42)
+    prices = [base]
+    for _ in range(n - 1):
+        prices.append(prices[-1] * (1 + np.random.randn() * 0.005))
+    return prices
+
+
+def _spike_prices(base_n=30, base=100.0, spike_mult=5.0):
+    """
+    Stable history followed by a single large up-spike on the last bar.
+    spike_mult scales how many σ the final move is (5× ensures it exceeds 2σ).
+    """
+    prices = [base] * base_n
+    # Estimate a realistic σ from a flat series: ~0 in theory; use a manual bump
+    # so the spike is relative to historical σ.  Inject tiny noise to get σ > 0.
+    np.random.seed(7)
+    prices = [base + np.random.randn() * 0.5 for _ in range(base_n)]
+    # Compute σ as the function would, then construct a spike that exceeds threshold.
+    baseline, sigma = _compute_baseline_and_sigma(prices)
+    if sigma == 0:
+        sigma = 0.005  # fallback for degenerate case
+    spike = base * sigma * spike_mult * VOLATILITY_TRIGGER_SIGMA + baseline
+    prices.append(spike)
+    return prices, baseline, sigma
+
+
+def test_apply_volatility_override_no_trigger_stable():
+    """Stable prices: no trigger, returns None."""
+    prices = _stable_prices(n=40)
+    store = make_in_memory_store()
+    result = apply_volatility_override("TEST", prices, store)
+    assert result is None
+    assert store.get("TEST") == {}
+
+
+def test_apply_volatility_override_fires_on_spike():
+    """A large spike (5×σ) should trigger momentum override."""
+    prices, _, _ = _spike_prices()
+    store = make_in_memory_store()
+    result = apply_volatility_override("NVDA", prices, store)
+    assert result == "trending"
+    entry = store.get("NVDA")
+    assert entry["triggered"] is True
+    assert entry["direction"] == "up"
+
+
+def test_apply_volatility_override_stays_active():
+    """Once triggered, subsequent bars without a reversal keep returning 'trending'."""
+    prices, baseline, sigma = _spike_prices()
+    store = make_in_memory_store()
+    # Trigger
+    apply_volatility_override("NVDA", prices, store)
+    # Extend with a modest gain — still above exit threshold
+    peak = prices[-1]
+    prices.append(peak * 1.02)
+    result = apply_volatility_override("NVDA", prices, store)
+    assert result == "trending"
+
+
+def test_apply_volatility_override_exits_on_retracement():
+    """
+    After a spike, a retracement that gives back >10% of the move above baseline
+    should clear the override and return None.
+    """
+    prices, baseline_at_trigger, _ = _spike_prices()
+    store = make_in_memory_store()
+    apply_volatility_override("NVDA", prices, store)
+
+    peak = store.get("NVDA")["peak_since_trigger"]
+    move = peak - baseline_at_trigger
+
+    # Price drops to just below exit threshold (baseline + 89% of move)
+    exit_price = baseline_at_trigger + move * (1 - MOMENTUM_EXIT_RETRACEMENT) - 0.01
+    prices.append(exit_price)
+    result = apply_volatility_override("NVDA", prices, store)
+
+    assert result is None
+    assert store.get("NVDA") == {}
+
+
+def test_apply_volatility_override_insufficient_data():
+    """Fewer than BASELINE_WINDOW + 2 bars → returns None, no state written."""
+    store = make_in_memory_store()
+    result = apply_volatility_override("SHORT", [100.0, 101.0], store)
+    assert result is None
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# classify_candidates + override integration
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_classify_candidates_uses_in_memory_store():
+    """classify_candidates accepts an explicit store and does not touch disk."""
+    store = make_in_memory_store()
+    df = pd.DataFrame({"Close": _stable_prices(n=60)})
+    result = classify_candidates({"STABLE": df}, state_store=store)
+    assert "STABLE" in result
+    assert result["STABLE"] in ("trending", "ranging")
+
+
+def test_classify_candidates_override_wins_over_price_history():
+    """
+    A ranging price series that ends with a 5σ spike should be reported as
+    "trending" when the volatility override fires.
+    """
+    # Build a ranging base, then append a spike
+    base = create_ranging_walk(n=50, start=100.0)
+    prices_with_spike, _, _ = _spike_prices(base_n=35, base=100.0)
+    # Use only the spiked series as close prices
+    df = pd.DataFrame({"Close": prices_with_spike})
+    store = make_in_memory_store()
+    result = classify_candidates({"RANGE_SPIKE": df}, state_store=store)
+    assert result["RANGE_SPIKE"] == "trending"
