@@ -350,6 +350,21 @@ class ResearchLoop:
                         changes[k] = max(abs(v) * 0.10, new_v)
                 # Non-numeric values (strings, bools) pass through unchanged
 
+        # ── Momentum sanity floors ────────────────────────────────────────────
+        # Champion params can sit in a signal-overproducing region (low
+        # min_momentum / short exit_cooldown_days).  When all exploit variants
+        # anchor to such a champion the backtest explodes to 1000+ trades.
+        # Enforce hard floors on the two parameters that gate trade frequency so
+        # every mutated variant stays in a structurally sane range regardless of
+        # what the champion won with.
+        strategy = mutated.get("strategy", "")
+        if strategy == "momentum":
+            if "min_momentum" in changes:
+                changes["min_momentum"] = max(1.02, changes["min_momentum"])
+            if "exit_cooldown_days" in changes:
+                # int floor of 3 days prevents whipsaw-driven trade explosion
+                changes["exit_cooldown_days"] = max(3, int(changes["exit_cooldown_days"]))
+
         mutated["name"] = f"{variant.get('name', 'variant')}_{iteration}"
         return mutated
 
@@ -753,7 +768,16 @@ class ResearchLoop:
             print(f"\n--- Iteration {i+1}/{self.runs} [{mode}] ---")
 
             for v_idx, variant in enumerate(variants):
-                mutated = self._mutate_variant(variant, i, v_idx, champion_params, mode)
+                # Diversity guard: in exploit mode force the first variant per
+                # iteration to use explore (own-changes base) rather than the
+                # shared champion base.  When champion params sit in a
+                # signal-overproducing region this breaks the contagion so at
+                # least one variant each round stays structurally independent.
+                effective_mode = mode
+                if mode == "exploit" and v_idx == 0:
+                    effective_mode = "explore"
+
+                mutated = self._mutate_variant(variant, i, v_idx, champion_params, effective_mode)
                 result = self._run_single_iteration(mutated, i + 1)
                 all_results.append(result)
 
