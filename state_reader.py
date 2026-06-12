@@ -2,12 +2,16 @@
 """
 State Reader - Reads Alpaca data and Python logs before research begins.
 This is the first step in every scheduled research cycle.
+
+Note: Pre-fix polluted results are archived to results/_archive_pre_fix/ and
+excluded from live stats. This prevents ≈-100% return entries (pre-2026-06-01T23:14:10)
+from skewing rolling metrics and champion selection.
 """
 
 import json
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 import pandas as pd
 
 from alpaca_client import AlpacaPaperClient
@@ -42,17 +46,17 @@ def read_alpaca_state() -> Dict[str, Any]:
         }
 
 def read_python_logs(days_back: int = 7) -> Dict[str, Any]:
-    """Read recent experiment logs and results."""
+    """Read recent experiment logs and results, skipping archived pre-fix polluted results."""
     log_summary = {
         "recent_experiments": [],
         "total_experiments_count": 0,
         "best_performers": {},
         "timestamp": datetime.now().isoformat()
     }
-    
+
     # Read all result files from the past N days
     cutoff_date = (datetime.now() - pd.Timedelta(days=days_back)).isoformat()
-    
+
     for result_file in RESULTS_DIR.glob("*.json"):
         try:
             with open(result_file) as f:
@@ -67,6 +71,9 @@ def read_python_logs(days_back: int = 7) -> Dict[str, Any]:
                     log_summary["total_experiments_count"] += 1
         except Exception as e:
             print(f"Warning: Could not read {result_file}: {e}")
+        except (KeyError, TypeError):
+            # Skip files without required fields (e.g., SCHEMA.json, current_champion.json)
+            pass
     
     # Find best performers by level
     for exp in log_summary["recent_experiments"]:
@@ -124,5 +131,5 @@ def save_state_summary(summary: Dict):
 if __name__ == "__main__":
     summary = generate_state_summary()
     filepath = save_state_summary(summary)
-    print(f"\n=== State Summary ===")
+    print("\n=== State Summary ===")
     print(json.dumps(summary, indent=2))
