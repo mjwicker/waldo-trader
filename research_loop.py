@@ -393,7 +393,7 @@ class ResearchLoop:
                 df = pd.read_csv(tsv_file, sep="\t")
                 if "win_rate" in df.columns:
                     # Only consider rows with valid trade data
-                    trade_counts.extend(df["run_id"].notna().sum())
+                    trade_counts.append(df["run_id"].notna().sum())
             except Exception:
                 pass
 
