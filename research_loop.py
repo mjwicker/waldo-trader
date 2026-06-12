@@ -22,7 +22,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import numpy as np
@@ -47,9 +47,10 @@ DEFAULT_STRATEGY = "mean_reversion"
 # Variants whose changes dict has zero recognised keys silently collapse to
 # default parameters (identical hash to every other such variant).  Filtering
 # them out at load time surfaces the problem rather than hiding it.
-_RECOGNIZED_KEYS: Dict[str, set] = {
+_RECOGNIZED_KEYS: Dict[str, Set[str]] = {
     "mean_reversion": {
-        "rsi_oversold", "rsi_overbought", "bb_period", "bb_std",
+        # bb_length is the key consumed by MeanReversionStrategy (bb_period was a stale alias)
+        "rsi_period", "rsi_oversold", "rsi_overbought", "bb_length", "bb_std",
         "macd_fast", "macd_slow", "macd_signal",
         "stop_loss_percent", "take_profit_percent",
     },
@@ -524,29 +525,40 @@ class ResearchLoop:
                             variants.append(variant)
                             variant_idx += 1
         else:
-            # Mean reversion axes: RSI oversold level, BB std dev, stop/take-profit
+            # Mean reversion axes.
+            # Post-PDT-removal (Alpaca paper, June 4 2026): short stop/take-profit values
+            # and tighter BB bands are now included.  These were previously avoided because
+            # the 4-trades-in-5-days PDT simulation penalised high-frequency roundtrips.
+            # The 200-trades/run sanity guard still applies — any variant that fires
+            # more than 200 trades will be caught by _validate_trade_count() and marked crash.
             rsi_oversold_range = [20, 25, 30, 35, 40, 45]
-            bb_std_range = [1.5, 2.0, 2.5, 3.0]
-            stop_loss_range = [3.0, 5.0, 8.0, 12.0]
-            take_profit_range = [5.0, 10.0, 15.0, 20.0]
+            bb_length_range = [10, 15, 20]          # shorter periods → faster reversion signal
+            bb_std_range = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
+            stop_loss_range = [1.5, 2.0, 3.0, 5.0, 8.0, 12.0]
+            take_profit_range = [2.0, 3.0, 5.0, 10.0, 15.0, 20.0]
 
             for rsi_oversold in rsi_oversold_range:
-                for bb_std in bb_std_range:
-                    for stop_loss in stop_loss_range:
-                        for take_profit in take_profit_range:
-                            variant = {
-                                "name": f"mean_rev_grid_{variant_idx}",
-                                "strategy": self.strategy_name,
-                                "changes": {
-                                    "rsi_oversold": rsi_oversold,
-                                    "bb_std": bb_std,
-                                    "stop_loss_percent": stop_loss,
-                                    "take_profit_percent": take_profit,
-                                },
-                                "description": f"Auto-generated mean_reversion variant {variant_idx}"
-                            }
-                            variants.append(variant)
-                            variant_idx += 1
+                for bb_length in bb_length_range:
+                    for bb_std in bb_std_range:
+                        for stop_loss in stop_loss_range:
+                            for take_profit in take_profit_range:
+                                variant = {
+                                    "name": f"mean_rev_grid_{variant_idx}",
+                                    "strategy": self.strategy_name,
+                                    "changes": {
+                                        "rsi_oversold": rsi_oversold,
+                                        "bb_length": bb_length,
+                                        "bb_std": bb_std,
+                                        "stop_loss_percent": stop_loss,
+                                        "take_profit_percent": take_profit,
+                                    },
+                                    "description": (
+                                        f"Auto-generated mean_reversion variant {variant_idx} "
+                                        f"(post-PDT sweep)"
+                                    ),
+                                }
+                                variants.append(variant)
+                                variant_idx += 1
 
         return variants
     
