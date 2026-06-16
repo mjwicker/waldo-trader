@@ -571,18 +571,64 @@ class ResearchLoop:
             self.market_data.update(download_data(STABLE_TICKERS))
         return self.market_data
     
+    def _append_index_row(self, result: Dict[str, Any]) -> None:
+        """Append a compact summary row to the per-session JSONL index.
+
+        Every run (keep, discard, crash) gets one line in the index so the
+        auditor can reconstruct sweep history without loading full JSON files.
+        Full JSON is reserved for champion-worthy runs only (see _save_json_result).
+
+        Index file: results/index_YYYYMMDD.jsonl (one JSON object per line).
+        """
+        row = {
+            "run_id": result.get("run_id", ""),
+            "strategy": result.get("strategy", ""),
+            "params_hash": result.get("params_hash", ""),
+            "timestamp": result.get("timestamp", ""),
+            "sharpe": result.get("sharpe", 0.0),
+            "max_drawdown": result.get("max_drawdown", 0.0),
+            "win_rate": result.get("win_rate", 0.0),
+            "profit_factor": result.get("profit_factor", 0.0),
+            "total_return": result.get("total_return", 0.0),
+            "num_trades": result.get("num_trades", 0),
+            "elapsed_seconds": result.get("elapsed_seconds", 0.0),
+            "status": result.get("status", "unknown"),
+        }
+        index_path = self.output_dir / f"index_{self.session_id}.jsonl"
+        with open(index_path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+
     def _save_json_result(self, result: Dict) -> Path:
-        """Save full result to JSON file."""
+        """Save full result JSON — champion-only writes.
+
+        Only "keep" results get a full JSON file written.  All other statuses
+        (discard, crash, timeout, degenerate) are summarised in the per-session
+        JSONL index via _append_index_row() instead, which is called by the
+        run loop unconditionally.  This reduces write volume from O(all runs)
+        to O(champion runs).
+
+        Returns the path that was written (for logging), or a virtual path for
+        non-champion runs that were intentionally skipped.
+        """
+        status = result.get("status", "unknown")
         run_id = result["run_id"]
+
+        # Always write a compact summary row to the index
+        self._append_index_row(result)
+
+        if status != "keep":
+            # Non-champion: index row is sufficient — skip full JSON write
+            return self.output_dir / f"(index only) {run_id}"
+
         filename = f"backtest_{self.session_id}_{run_id}.json"
         filepath = self.output_dir / filename
-        
+
         # Convert any non-serializable objects
         serializable_result = self._make_serializable(result)
-        
-        with open(filepath, 'w') as f:
+
+        with open(filepath, "w") as f:
             json.dump(serializable_result, f, indent=2, default=str)
-        
+
         return filepath
     
     def _save_tsv_result(self, results: List[Dict]) -> Path:
@@ -807,9 +853,10 @@ class ResearchLoop:
                     live_champion_sharpe = result_sharpe
                     champion_params = dict(mutated["changes"])
 
-                # Save JSON result
+                # Save JSON result (champion-only; others get an index row)
                 json_path = self._save_json_result(result)
-                print(f"    Saved: {json_path.name}")
+                if result["status"] == "keep":
+                    print(f"    Saved: {json_path.name}")
         
         # Save TSV summary
         tsv_path = self._save_tsv_result(all_results)
@@ -1057,7 +1104,8 @@ class ResearchLoop:
 
     def _log_to_wiki(self, summary: Dict[str, Any]):
         """
-        Append a summary line to Wiki/log.md after sweep completes.
+        Prepend a summary line at the top of Wiki/log.md after sweep completes
+        (so the file reads newest-first / reverse-chronological from top to bottom).
 
         Format: ## [YYYY-MM-DD] waldo-trader | backtest | sweep —
                 strategy: X, runs: N, best_sharpe: Y.YY, avg_trades: Z, status: OK/ALERT
@@ -1096,7 +1144,7 @@ class ResearchLoop:
             f"avg_trades: {avg_trades:.0f}, status: {status}\n"
         )
 
-        # Append to Wiki/log.md
+        # Prepend to top of Wiki/log.md (newest first)
         try:
             # Read existing content
             existing_content = ""
