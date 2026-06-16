@@ -890,6 +890,9 @@ class ResearchLoop:
             "tsv_path": str(tsv_path)
         }
 
+        # Print structured summary for cron log hygiene
+        self._print_structured_summary(summary)
+
         # Log to Wiki/log.md for cross-project audit
         self._log_to_wiki(summary)
 
@@ -1074,6 +1077,9 @@ class ResearchLoop:
             "strategy": "per_candidate_sweep",  # For logging
         }
 
+        # Print structured summary for cron log hygiene
+        self._print_structured_summary(summary)
+
         # Log to Wiki/log.md for cross-project audit
         self._log_to_wiki(summary)
 
@@ -1101,6 +1107,83 @@ class ResearchLoop:
             json.dump(champion_data, f, indent=2)
 
         print(f"Champion updated: {champion_file}")
+
+    def _print_structured_summary(self, summary: Dict[str, Any]):
+        """
+        Print a structured summary with key metrics for cron log hygiene.
+
+        Includes: backtest counts, Sharpe statistics, trade volume stats, and anomaly flags.
+        """
+        all_results = summary.get("all_results", [])
+        if not all_results:
+            return
+
+        completed = [r for r in all_results if r.get("status") not in ("crash", "timeout", "error")]
+        crashed = [r for r in all_results if r.get("status") in ("crash", "timeout", "error")]
+
+        # Backtest count summary
+        print(f"\n{'='*60}")
+        print("STRUCTURED SUMMARY")
+        print(f"{'='*60}")
+        print("Backtest Counts:")
+        print(f"  Completed: {len(completed)}")
+        print(f"  Crashed/Timeout: {len(crashed)}")
+        print(f"  Total: {len(all_results)}")
+
+        # Sharpe ratio statistics
+        sharpes = [r.get("sharpe", 0) for r in completed]
+        if sharpes:
+            sharpe_min = min(sharpes)
+            sharpe_max = max(sharpes)
+            sharpe_mean = sum(sharpes) / len(sharpes)
+            sharpe_std = (sum((x - sharpe_mean) ** 2 for x in sharpes) / len(sharpes)) ** 0.5
+
+            print("\nSharpe Ratio Range:")
+            print(f"  Min: {sharpe_min:.3f}")
+            print(f"  Max: {sharpe_max:.3f}")
+            print(f"  Mean: {sharpe_mean:.3f}")
+            print(f"  StdDev: {sharpe_std:.3f}")
+
+        # Trade volume statistics
+        trades = [r.get("num_trades", 0) for r in completed]
+        if trades:
+            trades_min = min(trades)
+            trades_max = max(trades)
+            trades_mean = sum(trades) / len(trades)
+
+            print("\nTrade Volume Stats:")
+            print(f"  Min Trades: {trades_min}")
+            print(f"  Max Trades: {trades_max}")
+            print(f"  Avg Trades: {trades_mean:.1f}")
+
+        # Anomaly flags
+        anomalies = []
+
+        # Check for excessively high trade counts (>200)
+        excessive_trades = [r for r in completed if r.get("num_trades", 0) > 200]
+        if excessive_trades:
+            anomalies.append(f"HIGH_TRADE_COUNT: {len(excessive_trades)} strategies with >200 trades")
+
+        # Check for Sharpe cliffs (big gaps between runs)
+        if len(sharpes) > 1:
+            sharpe_diffs = [abs(sharpes[i] - sharpes[i-1]) for i in range(1, len(sharpes))]
+            large_jumps = [d for d in sharpe_diffs if d > 3.0]
+            if large_jumps:
+                anomalies.append(f"SHARPE_CLIFF: {len(large_jumps)} transitions with >3.0 Sharpe jump")
+
+        # Check for zero Sharpes (degenerate runs)
+        zero_sharpe = [r for r in completed if r.get("sharpe", 0) == 0]
+        if zero_sharpe:
+            anomalies.append(f"ZERO_SHARPE: {len(zero_sharpe)} completed runs with Sharpe=0")
+
+        if anomalies:
+            print("\nAnomalies Detected:")
+            for anomaly in anomalies:
+                print(f"  ⚠️ {anomaly}")
+        else:
+            print("\nAnomalies: none")
+
+        print(f"{'='*60}\n")
 
     def _log_to_wiki(self, summary: Dict[str, Any]):
         """
