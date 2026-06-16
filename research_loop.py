@@ -990,6 +990,68 @@ class ResearchLoop:
 
         return result
 
+    def _run_backtest_for_portfolio(
+        self,
+        portfolio_data: Dict[str, Any],
+        variant: Dict[str, Any],
+        iteration: int,
+        family: str,
+    ) -> Dict[str, Any]:
+        """Run a single backtest across the full portfolio for one variant config.
+
+        Passes all symbols in *portfolio_data* to Backtester.run() in one call so
+        the engine computes a single combined equity curve.  Portfolio Sharpe (from
+        that combined curve) is used as the optimization target — not the best
+        per-symbol Sharpe.
+
+        Args:
+            portfolio_data: Full market_data dict for the family (all symbols).
+            variant:        Variant config dict (strategy + changes).
+            iteration:      1-based iteration index (for run_id labelling).
+            family:         Strategy family name ("momentum" or "mean_reversion").
+
+        Returns:
+            Standard result dict compatible with _determine_status / _save_json_result.
+        """
+        run_id = (
+            f"portfolio_{family}_{variant.get('name', 'unknown')}"
+            f"_{iteration}_{uuid.uuid4().hex[:6]}"
+        )
+        start_time = time.time()
+
+        result, completed = run_backtest_with_timeout(
+            variant, portfolio_data, run_id, timeout=BACKTEST_TIMEOUT_SECONDS
+        )
+
+        elapsed = time.time() - start_time
+        # Tag the result with the set of symbols so logs remain auditable.
+        symbols_list = list(portfolio_data.keys())
+        result["symbols"] = symbols_list
+        # "symbol" (singular) keeps backward compatibility with result-scanning
+        # code that predates the portfolio path (e.g. existing tests and the
+        # _update_champion logging helper).  When only one instrument is in the
+        # portfolio the value is unambiguous; when multiple, we use the family
+        # name so callers that do regime lookups get a clear miss rather than a
+        # silent wrong answer.
+        result["symbol"] = symbols_list[0] if len(symbols_list) == 1 else family
+
+        if completed:
+            try:
+                self._validate_trade_count(result)
+            except AssertionError as e:
+                result["status"] = "crash"
+                result["error"] = str(e)
+                result["elapsed_seconds"] = elapsed
+                return result
+
+            result["status"] = self._determine_status(result)
+            result["elapsed_seconds"] = elapsed
+        else:
+            result["status"] = "crash"
+            result["elapsed_seconds"] = elapsed
+
+        return result
+
     def run_per_candidate(self) -> Dict[str, Any]:
         """
         Per-candidate strategy-family sweep.
@@ -1028,24 +1090,49 @@ class ResearchLoop:
         print(f"Momentum variants: {len(momentum_variants)}")
         print(f"Mean-reversion variants: {len(mean_rev_variants)}\n")
 
-        # ── 4. Run backtests ─────────────────────────────────────────────
-        all_results: List[Dict] = []
-        keep_count = discard_count = crash_count = 0
-
-        # Evolutionary search state shared across all symbols in this run
-        champion_params = self._load_champion_params()
-        live_champion_score = self.champion_score
-
+        # ── 4. Split market data by family ───────────────────────────────
+        # Build a per-family portfolio dict so each Backtester.run() call
+        # receives all instruments routed to that family in one shot.
+        # An instrument with no data is silently excluded (same guard as before).
+        momentum_portfolio: Dict = {}
+        mean_rev_portfolio: Dict = {}
         for symbol, regime in regimes.items():
             symbol_data = self.market_data.get(symbol)
             if symbol_data is None or (hasattr(symbol_data, "empty") and symbol_data.empty):
                 print(f"  Skipping {symbol}: no data")
                 continue
+            family = strategy_family_for_regime(regime)
+            if family == "momentum":
+                momentum_portfolio[symbol] = symbol_data
+            else:
+                mean_rev_portfolio[symbol] = symbol_data
 
-            family   = strategy_family_for_regime(regime)
-            variants = momentum_variants if family == "momentum" else mean_rev_variants
+        print(
+            f"Portfolio split — momentum: {list(momentum_portfolio.keys())}, "
+            f"mean_reversion: {list(mean_rev_portfolio.keys())}\n"
+        )
 
-            print(f"\n── {symbol} [{regime} → {family}] ──")
+        # ── 5. Run backtests — one full-portfolio call per variant ────────
+        all_results: List[Dict] = []
+        keep_count = discard_count = crash_count = 0
+
+        # Evolutionary search state shared across both families
+        champion_params = self._load_champion_params()
+        live_champion_score = self.champion_score
+
+        # Sweep each family independently; variants are scored on portfolio Sharpe.
+        for family, portfolio_data, variants in (
+            ("momentum", momentum_portfolio, momentum_variants),
+            ("mean_reversion", mean_rev_portfolio, mean_rev_variants),
+        ):
+            if not portfolio_data:
+                print(f"No instruments routed to {family} — skipping family.")
+                continue
+            if not variants:
+                print(f"No variants loaded for {family} — skipping family.")
+                continue
+
+            print(f"\n── Family: {family} ({len(portfolio_data)} symbols) ──")
 
             for i in range(self.runs):
                 if i % 5 == 0:
@@ -1056,8 +1143,17 @@ class ResearchLoop:
                     mode = "exploit"
 
                 for v_idx, variant in enumerate(variants):
-                    mutated = self._mutate_variant(variant, i, v_idx, champion_params, mode)
-                    result = self._run_backtest_for_symbol(symbol, symbol_data, mutated, i + 1)
+                    effective_mode = mode
+                    if mode == "exploit" and v_idx == 0:
+                        effective_mode = "explore"
+
+                    mutated = self._mutate_variant(
+                        variant, i, v_idx, champion_params, effective_mode
+                    )
+                    # Single full-portfolio backtest — scores on combined equity curve
+                    result = self._run_backtest_for_portfolio(
+                        portfolio_data, mutated, i + 1, family
+                    )
                     all_results.append(result)
 
                     if result["status"] == "keep":
@@ -1067,20 +1163,24 @@ class ResearchLoop:
                     else:
                         crash_count += 1
 
-                    # Update in-run champion
+                    # Update in-run champion using portfolio composite score
                     result_score = result.get("composite_score") or 0.0
                     if result_score > live_champion_score:
                         live_champion_score = result_score
                         champion_params = dict(mutated["changes"])
 
-                    sharpe_str = f"{result.get('sharpe', 0):.3f}" if result["status"] not in ("crash", "timeout") else "n/a"
+                    sharpe_str = (
+                        f"{result.get('sharpe', 0):.3f}"
+                        if result["status"] not in ("crash", "timeout")
+                        else "n/a"
+                    )
                     print(
-                        f"  [{symbol}] {mutated.get('name', '?')} iter={i+1} [{mode}] "
-                        f"Sharpe={sharpe_str} status={result['status']}"
+                        f"  [{family}] {mutated.get('name', '?')} iter={i+1} [{effective_mode}] "
+                        f"PortfolioSharpe={sharpe_str} status={result['status']}"
                     )
                     self._save_json_result(result)
 
-        # ── 5. Save TSV + champion update ────────────────────────────────
+        # ── 6. Save TSV + champion update ────────────────────────────────
         tsv_path = self._save_tsv_result(all_results)
 
         completed = [r for r in all_results if r["status"] not in ("crash", "timeout", "error")]
@@ -1091,10 +1191,11 @@ class ResearchLoop:
         print(f"Results: {keep_count} keep / {discard_count} discard / {crash_count} crash")
 
         if best:
+            symbols_str = ",".join(best.get("symbols") or [best.get("symbol", "?")])
             print(
                 f"Best: Score={best.get('composite_score', 0):.4f}  "
-                f"Sharpe={best.get('sharpe', 0):.3f}  "
-                f"symbol={best.get('symbol', '?')}  "
+                f"PortfolioSharpe={best.get('sharpe', 0):.3f}  "
+                f"symbols=[{symbols_str}]  "
                 f"run_id={best.get('run_id', '?')}"
             )
             if best.get("composite_score", 0) > self.champion_score:
@@ -1108,6 +1209,8 @@ class ResearchLoop:
             "session_id": self.session_id,
             "mode": "per_candidate",
             "regimes": regimes,
+            "momentum_portfolio": list(momentum_portfolio.keys()),
+            "mean_rev_portfolio": list(mean_rev_portfolio.keys()),
             "total_runs": self.runs,
             "variants_tested": len(momentum_variants) + len(mean_rev_variants),
             "all_results": all_results,
