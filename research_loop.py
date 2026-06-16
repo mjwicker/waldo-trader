@@ -62,6 +62,32 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
 }
 
 
+# ──────────────────────────── Composite Score ────────────────────────────────
+# Mirrors the formula in autoresearch/run_backtest_experiment.py.
+# Defined here (not imported) to avoid a circular import — run_backtest_experiment
+# imports _run_real_backtest and _convert_yfinance_to_backtest_format from this module.
+
+def _composite_score(sharpe: float, max_drawdown_pct: float, profit_factor: float) -> float:
+    """
+    Single target metric: sharpe * (1 - max_drawdown_fraction) * profit_factor
+
+    Args:
+        sharpe: Annualized Sharpe ratio.
+        max_drawdown_pct: Max drawdown as a percentage (e.g. 12.5 = 12.5%).
+        profit_factor: Total wins / total losses (0.0 if no losing trades).
+
+    Returns:
+        Composite score >= 0.0. Returns 0.0 for degenerate inputs.
+    """
+    if sharpe <= 0:
+        return 0.0
+    dd_fraction = min(max(max_drawdown_pct, 0.0), 100.0) / 100.0
+    pf_capped = min(profit_factor, 10.0) if profit_factor != float("inf") else 10.0
+    if pf_capped <= 0:
+        return 0.0
+    return max(sharpe * (1.0 - dd_fraction) * pf_capped, 0.0)
+
+
 # ======================= REAL BACKTEST ENGINE =======================
 # Uses the actual Backtester from backtest.py with yfinance historical data.
 
@@ -248,7 +274,7 @@ class ResearchLoop:
         self.output_dir.mkdir(exist_ok=True, parents=True)
 
         # State
-        self.champion_sharpe = self._load_champion_sharpe()
+        self.champion_score = self._load_champion_score()
         self.run_history: List[Dict] = []
         self.market_data: Dict = {}
 
@@ -258,8 +284,8 @@ class ResearchLoop:
         # Trade count guard
         self.trade_count_threshold = self._compute_trade_count_threshold()
         
-    def _load_champion_sharpe(self) -> float:
-        """Load the current champion's Sharpe ratio."""
+    def _load_champion_score(self) -> float:
+        """Load the current champion's composite score."""
         champion_file = self.output_dir / "current_champion.json"
         if champion_file.exists():
             try:
@@ -714,7 +740,7 @@ class ResearchLoop:
         return ""
 
     def _determine_status(self, result: Dict) -> str:
-        """Determine if result should be kept or discarded based on Sharpe."""
+        """Determine if result should be kept or discarded based on composite score."""
         if result.get("status") in ["timeout", "crash", "error"]:
             return "crash"
 
@@ -727,12 +753,18 @@ class ResearchLoop:
         if num_trades > 0 and win_rate == 0.0 and profit_factor == float("inf"):
             return "degenerate"
 
-        sharpe = result.get("sharpe", 0)
+        # Compute composite score for this result (same formula as autoresearch harness)
+        score = _composite_score(
+            sharpe=result.get("sharpe", 0.0),
+            max_drawdown_pct=result.get("max_drawdown", 0.0),
+            profit_factor=result.get("profit_factor", 0.0),
+        )
+        result["composite_score"] = score
 
         # Keep if beats champion threshold
-        if sharpe > self.champion_sharpe * (1 + self.champion_threshold):
+        if score > self.champion_score * (1 + self.champion_threshold):
             return "keep"
-        elif sharpe > self.champion_sharpe:
+        elif score > self.champion_score:
             return "keep"  # Still keep if it's competitive
         else:
             return "discard"
@@ -786,18 +818,18 @@ class ResearchLoop:
         """
         print(f"\n{'='*60}")
         print(f"RESEARCH LOOP — Strategy: {self.strategy_name}")
-        print(f"Champion Sharpe: {self.champion_sharpe:.3f}")
+        print(f"Champion Score: {self.champion_score:.3f}")
         print(f"Total Runs: {self.runs}")
         print(f"{'='*60}\n")
-        
+
         # Load variants
         variants = self._load_variants()
         print(f"Loaded {len(variants)} variants")
-        
+
         # Load market data
         self._load_market_data()
         print(f"Loaded {len(self.market_data)} symbols of market data\n")
-        
+
         # Track results
         all_results = []
         keep_count = 0
@@ -808,7 +840,7 @@ class ResearchLoop:
         # result beats the current best, so exploit mutations home in on the
         # winning region as the run progresses.
         champion_params = self._load_champion_params()
-        live_champion_sharpe = self.champion_sharpe
+        live_champion_score = self.champion_score
 
         # Run iterations
         for i in range(self.runs):
@@ -848,34 +880,40 @@ class ResearchLoop:
                     crash_count += 1
 
                 # Update in-run champion for exploit mutations
-                result_sharpe = result.get("sharpe") or 0.0
-                if result_sharpe > live_champion_sharpe:
-                    live_champion_sharpe = result_sharpe
+                result_score = result.get("composite_score") or 0.0
+                if result_score > live_champion_score:
+                    live_champion_score = result_score
                     champion_params = dict(mutated["changes"])
 
                 # Save JSON result (champion-only; others get an index row)
                 json_path = self._save_json_result(result)
                 if result["status"] == "keep":
                     print(f"    Saved: {json_path.name}")
-        
+
         # Save TSV summary
         tsv_path = self._save_tsv_result(all_results)
         print(f"\n{'='*60}")
         print("Research loop complete!")
         print(f"Results saved to: {tsv_path}")
         print(f"Summary: {keep_count} keep, {discard_count} discard, {crash_count} crash")
-        
-        # Find best result
+
+        # Find best result by composite score
         completed_results = [r for r in all_results if r["status"] != "crash"]
         if completed_results:
-            best = max(completed_results, key=lambda r: r.get("sharpe", 0))
-            print(f"Best Sharpe: {best.get('sharpe', 0):.4f} (run_id: {best.get('run_id')})")
-            
+            best = max(completed_results, key=lambda r: r.get("composite_score", 0))
+            print(
+                f"Best Score: {best.get('composite_score', 0):.4f} "
+                f"(Sharpe={best.get('sharpe', 0):.3f}, run_id: {best.get('run_id')})"
+            )
+
             # Update champion if best is better
-            if best.get("sharpe", 0) > self.champion_sharpe:
-                print(f"🎉 New champion! Sharpe {best.get('sharpe', 0):.4f} > {self.champion_sharpe:.4f}")
+            if best.get("composite_score", 0) > self.champion_score:
+                print(
+                    f"New champion! Score {best.get('composite_score', 0):.4f} "
+                    f"> {self.champion_score:.4f}"
+                )
                 self._update_champion(best)
-        
+
         # Return summary
         summary = {
             "session_id": self.session_id,
@@ -886,7 +924,7 @@ class ResearchLoop:
             "keep_count": keep_count,
             "discard_count": discard_count,
             "crash_count": crash_count,
-            "champion_sharpe": self.champion_sharpe,
+            "champion_score": self.champion_score,
             "tsv_path": str(tsv_path)
         }
 
@@ -965,7 +1003,7 @@ class ResearchLoop:
         """
         print(f"\n{'='*60}")
         print("RESEARCH LOOP — Per-Candidate Family Selector")
-        print(f"Champion Sharpe: {self.champion_sharpe:.3f}")
+        print(f"Champion Score: {self.champion_score:.3f}")
         print(f"Iterations per symbol-variant pair: {self.runs}")
         print(f"{'='*60}\n")
 
@@ -996,7 +1034,7 @@ class ResearchLoop:
 
         # Evolutionary search state shared across all symbols in this run
         champion_params = self._load_champion_params()
-        live_champion_sharpe = self.champion_sharpe
+        live_champion_score = self.champion_score
 
         for symbol, regime in regimes.items():
             symbol_data = self.market_data.get(symbol)
@@ -1030,9 +1068,9 @@ class ResearchLoop:
                         crash_count += 1
 
                     # Update in-run champion
-                    result_sharpe = result.get("sharpe") or 0.0
-                    if result_sharpe > live_champion_sharpe:
-                        live_champion_sharpe = result_sharpe
+                    result_score = result.get("composite_score") or 0.0
+                    if result_score > live_champion_score:
+                        live_champion_score = result_score
                         champion_params = dict(mutated["changes"])
 
                     sharpe_str = f"{result.get('sharpe', 0):.3f}" if result["status"] not in ("crash", "timeout") else "n/a"
@@ -1046,7 +1084,7 @@ class ResearchLoop:
         tsv_path = self._save_tsv_result(all_results)
 
         completed = [r for r in all_results if r["status"] not in ("crash", "timeout", "error")]
-        best = max(completed, key=lambda r: r.get("sharpe", 0)) if completed else None
+        best = max(completed, key=lambda r: r.get("composite_score", 0)) if completed else None
 
         print(f"\n{'='*60}")
         print("Per-candidate sweep complete!")
@@ -1054,12 +1092,16 @@ class ResearchLoop:
 
         if best:
             print(
-                f"Best: Sharpe={best.get('sharpe', 0):.4f}  "
+                f"Best: Score={best.get('composite_score', 0):.4f}  "
+                f"Sharpe={best.get('sharpe', 0):.3f}  "
                 f"symbol={best.get('symbol', '?')}  "
                 f"run_id={best.get('run_id', '?')}"
             )
-            if best.get("sharpe", 0) > self.champion_sharpe:
-                print(f"New champion! {best.get('sharpe', 0):.4f} > {self.champion_sharpe:.4f}")
+            if best.get("composite_score", 0) > self.champion_score:
+                print(
+                    f"New champion! Score {best.get('composite_score', 0):.4f} "
+                    f"> {self.champion_score:.4f}"
+                )
                 self._update_champion(best)
 
         summary = {
@@ -1072,7 +1114,7 @@ class ResearchLoop:
             "keep_count": keep_count,
             "discard_count": discard_count,
             "crash_count": crash_count,
-            "champion_sharpe": self.champion_sharpe,
+            "champion_score": self.champion_score,
             "tsv_path": str(tsv_path),
             "strategy": "per_candidate_sweep",  # For logging
         }
@@ -1098,7 +1140,11 @@ class ResearchLoop:
             "win_rate": result.get("win_rate"),
             "profit_factor": result.get("profit_factor"),
             "total_return": result.get("total_return"),
-            "composite_score": result.get("sharpe", 0),  # Using Sharpe as the score
+            "composite_score": result.get("composite_score") or _composite_score(
+                sharpe=result.get("sharpe", 0.0),
+                max_drawdown_pct=result.get("max_drawdown", 0.0),
+                profit_factor=result.get("profit_factor", 0.0),
+            ),
             "run_id": result.get("run_id"),
             "last_updated": datetime.now().isoformat()
         }

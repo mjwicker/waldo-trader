@@ -4,7 +4,6 @@ import json
 import pandas as pd
 import pytest
 from pathlib import Path
-from unittest.mock import patch
 
 from research_loop import ResearchLoop
 
@@ -77,28 +76,33 @@ def test_load_market_data_tiny_dataset(monkeypatch, temp_results, tiny_tickers):
 
 
 def test_determine_status_logic(temp_results):
-    """_determine_status correctly decides keep/discard/crash."""
+    """_determine_status correctly decides keep/discard/crash based on composite score."""
     loop = ResearchLoop(strategy_name="mean_reversion", champion_threshold=0.05, output_dir=temp_results)
-    # Default champion_sharpe = 1.0
+    # Default champion_score = 1.0
+    # composite_score = sharpe * (1 - dd_fraction) * profit_factor
+    # To beat champion_score=1.0 with threshold=0.05, need composite > 1.05
 
-    assert loop._determine_status({"status": "completed", "sharpe": 1.15}) == "keep"
-    assert loop._determine_status({"status": "completed", "sharpe": 1.02}) == "keep"
-    assert loop._determine_status({"status": "completed", "sharpe": 0.85}) == "discard"
+    # sharpe=1.5, dd=10%, pf=1.5 → 1.5 * 0.9 * 1.5 = 2.025 → keep
+    assert loop._determine_status({"status": "completed", "sharpe": 1.5, "max_drawdown": 10.0, "profit_factor": 1.5}) == "keep"
+    # sharpe=1.1, dd=5%, pf=1.1 → 1.1 * 0.95 * 1.1 = 1.1495 → keep (beats champion_score*1.05=1.05)
+    assert loop._determine_status({"status": "completed", "sharpe": 1.1, "max_drawdown": 5.0, "profit_factor": 1.1}) == "keep"
+    # sharpe=0.5, dd=50%, pf=0.8 → 0.5 <= 0, actually 0.5>0: 0.5*0.5*0.8=0.2 → discard (< 1.0)
+    assert loop._determine_status({"status": "completed", "sharpe": 0.5, "max_drawdown": 50.0, "profit_factor": 0.8}) == "discard"
     assert loop._determine_status({"status": "timeout"}) == "crash"
     assert loop._determine_status({"status": "error"}) == "crash"
 
 
-def test_load_champion_sharpe(temp_results):
-    """Tests _load_champion_sharpe reading from current_champion.json."""
+def test_load_champion_score(temp_results):
+    """Tests _load_champion_score reading composite_score from current_champion.json."""
     temp_results.mkdir(parents=True, exist_ok=True)
     (temp_results / "current_champion.json").write_text(json.dumps({"composite_score": 2.71}))
 
     loop = ResearchLoop(strategy_name="mean_reversion", output_dir=temp_results)
-    assert loop.champion_sharpe == pytest.approx(2.71)
+    assert loop.champion_score == pytest.approx(2.71)
 
     (temp_results / "current_champion.json").unlink()
     loop2 = ResearchLoop(strategy_name="mean_reversion", output_dir=temp_results)
-    assert loop2.champion_sharpe == 1.0
+    assert loop2.champion_score == 1.0
 
 
 @pytest.mark.slow
