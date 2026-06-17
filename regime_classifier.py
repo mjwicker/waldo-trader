@@ -6,10 +6,12 @@ Profiles each candidate instrument's price history and returns a regime label
 ("trending" or "ranging") so the research loop can route each symbol to the
 strategy family that fits its current behaviour.
 
-Three complementary signals are combined:
+Four complementary signals are combined:
   1. Hurst exponent  — H > 0.55 → trending; H < 0.45 → ranging
   2. ADX (Average Directional Index) — ADX > 25 → trending
   3. Return autocorrelation (lag-1) — positive → trending; negative → ranging
+  4. Index breadth (SPY + QQQ) — both indices trending → bullish macro bias
+     that nudges ambiguous stocks toward "trending"; both ranging → "ranging" nudge.
 
 Each metric casts a vote; majority wins.  When fewer than MIN_BARS bars are
 available the function falls back to "trending" (momentum is the default
@@ -20,15 +22,16 @@ Public API
 classify_regime(prices: List[float], *, n_lags: int = 20) -> str
     Returns "trending" or "ranging".
 
-classify_candidates(market_data: Dict[str, DataFrame]) -> Dict[str, str]
+classify_candidates(market_data: Dict[str, DataFrame], index_data: Optional[Dict[str, DataFrame]] = None) -> Dict[str, str]
     Runs classify_regime over every symbol and returns a mapping
     {symbol: "trending" | "ranging"}.
+    index_data, if provided, must contain DataFrames keyed by index symbols
+    (e.g. "SPY", "QQQ").  When omitted the index vote is skipped.
 """
 
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -45,6 +48,12 @@ ADX_TREND_THRESHOLD = 25.0   # above this → trending
 HURST_TREND_THRESHOLD = 0.55  # above this → trending
 HURST_RANGE_THRESHOLD = 0.45  # below this → ranging (between is ambiguous)
 AUTOCORR_LAG = 1               # lag for return autocorrelation
+
+# ── index constants ─────────────────────────────────────────────────────────
+INDEX_SYMBOLS = ("SPY", "QQQ")           # broad-market indices used as macro filter
+INDEX_MA_FAST = 20                       # fast MA period for index trend detection
+INDEX_MA_SLOW = 50                       # slow MA period for index trend detection
+INDEX_MIN_BARS = INDEX_MA_SLOW + 5      # minimum bars needed to evaluate index regime
 
 # ── volatility override constants ──────────────────────────────────────────
 BASELINE_WINDOW = 20              # trading days for rolling baseline + σ
@@ -117,7 +126,6 @@ def _adx(highs: List[float], lows: List[float], closes: List[float], period: int
     prev_c = c[:-1]
     curr_h = h[1:]
     curr_l = lo[1:]
-    curr_c = c[1:]
 
     tr = np.maximum(curr_h - curr_l,
          np.maximum(np.abs(curr_h - prev_c),
@@ -311,21 +319,75 @@ def apply_volatility_override(
     return None
 
 
+# ── Index-aware macro signal ───────────────────────────────────────────────
+
+def _index_regime_vote(index_data: Dict[str, pd.DataFrame]) -> Optional[str]:
+    """
+    Derive a macro regime vote from broad-market index DataFrames.
+
+    Strategy: for each index in INDEX_SYMBOLS, check whether its fast SMA
+    (INDEX_MA_FAST) is above its slow SMA (INDEX_MA_SLOW) on the most recent
+    bar.  This is a pure trend-following signal — fast > slow means the index
+    is in an uptrend.
+
+    Voting:
+      - Both indices trending up   → "trending"
+      - Both indices NOT trending  → "ranging"
+      - Mixed (one each)           → None (abstain; no macro consensus)
+      - Missing / insufficient data for an index → that index is excluded
+
+    Returns "trending", "ranging", or None.
+    """
+    votes_trending = 0
+    votes_ranging = 0
+
+    for sym in INDEX_SYMBOLS:
+        df = index_data.get(sym)
+        if df is None or df.empty:
+            continue
+
+        close_col = "Close" if "Close" in df.columns else (
+            "Adj Close" if "Adj Close" in df.columns else df.columns[0]
+        )
+        prices: List[float] = df[close_col].dropna().tolist()
+        if len(prices) < INDEX_MIN_BARS:
+            continue
+
+        fast_ma = float(np.mean(prices[-INDEX_MA_FAST:]))
+        slow_ma = float(np.mean(prices[-INDEX_MA_SLOW:]))
+
+        if fast_ma > slow_ma:
+            votes_trending += 1
+        else:
+            votes_ranging += 1
+
+    if votes_trending > 0 and votes_ranging == 0:
+        return "trending"
+    if votes_ranging > 0 and votes_trending == 0:
+        return "ranging"
+    return None  # mixed or no data — abstain
+
+
 # ── Public API ─────────────────────────────────────────────────────────────
 
 def classify_regime(
     prices: List[float],
     highs: List[float] | None = None,
     lows: List[float] | None = None,
+    index_vote: Optional[str] = None,
 ) -> str:
     """
     Classify a single instrument's recent price history as "trending" or "ranging".
 
     Parameters
     ----------
-    prices : list of float   Close prices, oldest first.
-    highs  : list of float   High prices (optional; enables ADX vote).
-    lows   : list of float   Low prices  (optional; enables ADX vote).
+    prices     : list of float   Close prices, oldest first.
+    highs      : list of float   High prices (optional; enables ADX vote).
+    lows       : list of float   Low prices  (optional; enables ADX vote).
+    index_vote : "trending", "ranging", or None.
+                 Pre-computed macro vote from _index_regime_vote().  When
+                 provided it is added to the ballot as a fourth signal; None
+                 means the index ballot slot is skipped (abstain).
 
     Returns
     -------
@@ -372,6 +434,14 @@ def classify_regime(
         else:
             ranging_votes += 1
 
+    # --- Vote 4: Macro index breadth (SPY/QQQ) ---
+    if index_vote is not None:
+        total_votes += 1
+        if index_vote == "trending":
+            trending_votes += 1
+        else:
+            ranging_votes += 1
+
     if total_votes == 0:
         return "trending"  # fallback
 
@@ -381,6 +451,7 @@ def classify_regime(
 def classify_candidates(
     market_data: Dict[str, pd.DataFrame],
     state_store: Optional[RegimeStateStore] = None,
+    index_data: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> Dict[str, str]:
     """
     Run regime classification across every symbol in market_data.
@@ -391,6 +462,13 @@ def classify_candidates(
     state_store  : RegimeStateStore, optional.  Loads from / saves to
                    data/regime_state.json by default.  Pass an explicit store
                    (e.g. with a custom path or in-memory dict) in tests.
+    index_data   : dict  {symbol: DataFrame}, optional.  DataFrames for broad-
+                   market index instruments (e.g. SPY, QQQ).  When provided, a
+                   fourth macro vote is added to each symbol's ballot via
+                   _index_regime_vote().  Symbols that also appear in index_data
+                   are classified normally using their own price history — the
+                   index data is only used for the macro vote, not overriding
+                   the per-symbol signals.
 
     Returns
     -------
@@ -401,11 +479,16 @@ def classify_candidates(
     1. Volatility override — if today's return is ≥ 2 σ, or an active momentum
        event has not yet given back 10 % of its move, the symbol is "trending"
        regardless of price-history metrics.
-    2. Price-history classifier (Hurst + ADX + autocorrelation) — used when no
-       override is active.
+    2. Price-history classifier (Hurst + ADX + autocorrelation + index breadth)
+       — used when no override is active.
     """
     if state_store is None:
         state_store = RegimeStateStore()
+
+    # Compute the single macro vote once and reuse for all symbols.
+    macro_vote: Optional[str] = None
+    if index_data:
+        macro_vote = _index_regime_vote(index_data)
 
     regimes: Dict[str, str] = {}
 
@@ -433,7 +516,7 @@ def classify_candidates(
         if override is not None:
             regimes[symbol] = override
         else:
-            regimes[symbol] = classify_regime(prices, highs, lows)
+            regimes[symbol] = classify_regime(prices, highs, lows, index_vote=macro_vote)
 
     state_store.save()
     return regimes
