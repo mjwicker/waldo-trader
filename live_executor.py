@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""
+WaldoTrader daily market-close executor.
+
+Loads the current champion config, classifies each symbol's market regime
+(trending → momentum strategy, ranging → mean-reversion strategy), runs
+end-of-day signals against the full price history, and submits paper orders
+to Alpaca.
+
+Intended to run once per trading day at ~3:50pm ET via cron (before close so
+market orders fill same session). Skips automatically on holidays via Alpaca
+market-clock check.
+
+Usage:
+    python live_executor.py              # full run with all preflight gates
+    python live_executor.py --dry-run    # compute signals, print, no orders
+    python live_executor.py --force      # skip market-hours gate (after close)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+_REPO = Path(__file__).resolve().parent
+_RESULTS_DIR = _REPO / "results"
+_CHAMPION_FILE = _RESULTS_DIR / "current_champion.json"
+_LOG_DIR = _REPO / "logs"
+_WIKI_LOG = _REPO.parent / "Wiki" / "log.md"
+
+_LOG_DIR.mkdir(exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# Imports from existing WaldoTrader modules
+# ---------------------------------------------------------------------------
+sys.path.insert(0, str(_REPO))
+
+from prepare import download_data, GROWTH_TICKERS, STABLE_TICKERS
+from regime_classifier import classify_candidates, strategy_family_for_regime
+from strategies.momentum import MomentumStrategy
+from strategies.mean_reversion import MeanReversionStrategy
+from alpaca_client import AlpacaPaperClient
+from preflight import run_gates
+
+
+# ---------------------------------------------------------------------------
+# Champion loading
+# ---------------------------------------------------------------------------
+
+def load_champion() -> dict | None:
+    """Return champion dict from current_champion.json, or None if missing/invalid."""
+    if not _CHAMPION_FILE.exists():
+        print("[ERROR] No champion file found. Run the research loop first.")
+        return None
+    try:
+        with _CHAMPION_FILE.open() as fh:
+            return json.load(fh)
+    except Exception as e:
+        print(f"[ERROR] Could not read champion file: {e}")
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Data conversion
+# ---------------------------------------------------------------------------
+
+def dataframe_to_strategy_format(market_data: dict) -> dict:
+    """Convert {symbol: DataFrame} → {symbol: {prices, volumes, bar_time}}."""
+    result = {}
+    for symbol, df in market_data.items():
+        if df is None or df.empty:
+            continue
+        # DataFrame has columns: Close, Open, High, Low, Volume; index = Date
+        close_col = next((c for c in df.columns if c.lower() == "close"), None)
+        vol_col   = next((c for c in df.columns if c.lower() == "volume"), None)
+        if close_col is None:
+            continue
+        prices  = df[close_col].dropna().tolist()
+        volumes = df[vol_col].dropna().tolist() if vol_col else [1.0] * len(prices)
+        bar_time = df.index[-1] if hasattr(df.index[-1], "to_pydatetime") else datetime.now()
+        if hasattr(bar_time, "to_pydatetime"):
+            bar_time = bar_time.to_pydatetime()
+        result[symbol] = {"prices": prices, "volumes": volumes, "bar_time": bar_time}
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Position sizing
+# ---------------------------------------------------------------------------
+
+CASH_RESERVE = 0.20   # keep 20 % of buying power in reserve
+
+
+def compute_qty(buying_power: float, price: float, num_signals: int) -> float:
+    """Equal-weight allocation across all buy signals with 20 % cash reserve."""
+    if num_signals == 0 or price <= 0:
+        return 0.0
+    allocatable = buying_power * (1.0 - CASH_RESERVE)
+    per_signal  = allocatable / num_signals
+    return per_signal / price
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="WaldoTrader live executor")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Compute signals and print; skip order submission")
+    parser.add_argument("--force", action="store_true",
+                        help="Skip market-hours gate (use for manual after-close runs)")
+    args = parser.parse_args()
+
+    print(f"\n{'='*60}")
+    print(f"WaldoTrader Live Executor — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"Mode: {'DRY RUN' if args.dry_run else 'LIVE PAPER'}")
+    print(f"{'='*60}\n")
+
+    # ── 1. Preflight gates ───────────────────────────────────────────────
+    print("Running preflight gates...")
+    passed, message = run_gates(
+        skip_market_hours=args.force,
+        skip_alpaca=args.dry_run,
+    )
+    if message:
+        print(f"  {message}")
+    if not passed and not args.dry_run:
+        print("\n[ABORT] Preflight gates failed. Use --force to skip market-hours gate.")
+        return 2
+    print()
+
+    # ── 2. Load champion ────────────────────────────────────────────────
+    champion = load_champion()
+    if champion is None:
+        return 1
+
+    strategy_name = champion.get("strategy", "momentum")
+    params        = champion.get("params", {})
+    champ_sharpe  = champion.get("sharpe", 0)
+    champ_score   = champion.get("composite_score", 0)
+
+    print(f"Champion: {strategy_name}  score={champ_score:.4f}  sharpe={champ_sharpe:.3f}")
+    print(f"Params:   {params}\n")
+
+    # ── 3. Download / refresh market data ───────────────────────────────
+    print("Loading market data...")
+    raw_data: dict = {}
+    raw_data.update(download_data(GROWTH_TICKERS))
+    raw_data.update(download_data(STABLE_TICKERS))
+    print(f"  Loaded {len(raw_data)} symbols\n")
+
+    # ── 4. Regime classification ─────────────────────────────────────────
+    print("Classifying regimes...")
+    regimes = classify_candidates(raw_data)
+    momentum_data: dict = {}
+    mean_rev_data: dict = {}
+    for symbol, df in raw_data.items():
+        regime = regimes.get(symbol, "ranging")
+        family = strategy_family_for_regime(regime)
+        if family == "momentum":
+            momentum_data[symbol] = df
+        else:
+            mean_rev_data[symbol] = df
+    print(f"  Trending (momentum):      {sorted(momentum_data.keys())}")
+    print(f"  Ranging  (mean-reversion): {sorted(mean_rev_data.keys())}\n")
+
+    # ── 5. Connect to Alpaca ─────────────────────────────────────────────
+    client: AlpacaPaperClient | None = None
+    buying_power = 0.0
+    current_positions: dict[str, float] = {}
+
+    if not args.dry_run:
+        client = AlpacaPaperClient()
+        if client.client is None:
+            print("[ERROR] Could not connect to Alpaca. Use --dry-run to test offline.")
+            return 1
+
+        # Market-calendar guard — no-op on holidays and unexpected closures
+        if not client.is_market_open():
+            print("[SKIP] Market is closed right now (holiday or after-hours). No orders submitted.")
+            _append_log("skipped", {}, [], buying_power=0.0, dry_run=False)
+            return 0
+
+        account = client.get_account()
+        if "error" in account:
+            print(f"[ERROR] Could not fetch account: {account['error']}")
+            return 1
+        buying_power = account.get("buying_power", 0.0)
+
+        ok, raw_positions = client.try_get_positions()
+        if not ok:
+            print("[ERROR] Could not fetch positions (API failure). Aborting — will not trade blind.")
+            return 1
+        for p in raw_positions:
+            current_positions[p["symbol"]] = float(p["qty"])
+        print(f"Alpaca account: buying_power=${buying_power:,.2f}  "
+              f"open positions={len(current_positions)}\n")
+    else:
+        buying_power = 100_000.0   # simulated capital for dry-run display
+        print(f"Dry-run: simulating ${buying_power:,.0f} buying power\n")
+
+    # ── 6. Generate signals (champion family for entries; both for exits) ──────────
+    # Champion params drive the champion family (entries + intra-family exits).
+    # The off-family strategy runs with default params to evaluate any sell signals
+    # on positions stranded there by a regime or champion flip.
+    if strategy_name == "mean_reversion":
+        champ_strategy = MeanReversionStrategy(params)
+        champ_data     = mean_rev_data
+        off_data       = momentum_data
+        OffStrategy    = MomentumStrategy
+    else:
+        champ_strategy = MomentumStrategy(params)
+        champ_data     = momentum_data
+        off_data       = mean_rev_data
+        OffStrategy    = MeanReversionStrategy
+
+    if not champ_data:
+        print("[WARN] No symbols routed to champion family — checking off-family exits only.")
+
+    # Seed champion strategy with positions in its own family
+    champ_strategy.current_positions = {s: q for s, q in current_positions.items()
+                                         if s in champ_data}
+
+    # Warn about positions that fell out of both families — exit can't be evaluated
+    orphans = [s for s in current_positions
+               if s not in champ_data and s not in off_data]
+    for sym in orphans:
+        print(f"[WARN] Orphan position {sym}: not in any family dataset, exit not evaluated.")
+
+    # Champion-family signals (entries + exits within that family)
+    champ_signals: list = (
+        champ_strategy.generate_signals(dataframe_to_strategy_format(champ_data))
+        if champ_data else []
+    )
+
+    # Off-family exit signals — only instantiate if we actually hold positions there
+    off_positions = {s: q for s, q in current_positions.items() if s in off_data}
+    off_sell_signals: list = []
+    if off_positions and off_data:
+        off_strategy = OffStrategy({})          # default params fine — exit evaluation only
+        off_strategy.current_positions = off_positions
+        raw_off = off_strategy.generate_signals(dataframe_to_strategy_format(off_data))
+        off_sell_signals = [s for s in raw_off if s.action == "sell"]
+        if off_sell_signals:
+            print(f"  Off-family exits: {[s.symbol for s in off_sell_signals]}")
+
+    # Entries: champion family only. Exits: both families.
+    buy_signals  = [s for s in champ_signals if s.action == "buy"]
+    sell_signals = [s for s in champ_signals if s.action == "sell"] + off_sell_signals
+    signals      = buy_signals + sell_signals
+
+    print(f"Signals generated: {len(buy_signals)} buy / {len(sell_signals)} sell")
+    for sig in signals:
+        print(f"  {sig.action.upper():4s}  {sig.symbol:6s}  @{sig.price:.2f}  — {sig.reason}")
+    print()
+
+    if not signals:
+        print("No signals today. Nothing to submit.")
+        _append_log(strategy_name, params, signals, buying_power, dry_run=args.dry_run)
+        return 0
+
+    # ── 7. Size and submit orders ────────────────────────────────────────
+    orders_submitted = []
+    orders_skipped   = []
+
+    for sig in signals:
+        if sig.action == "buy":
+            qty = compute_qty(buying_power, sig.price, len(buy_signals))
+            if qty < 0.001:
+                orders_skipped.append((sig.symbol, "qty too small"))
+                continue
+        else:
+            # Sell: use actual held quantity from Alpaca
+            qty = current_positions.get(sig.symbol, sig.quantity)
+            if qty <= 0:
+                orders_skipped.append((sig.symbol, "no position to sell"))
+                continue
+
+        print(f"  {'[DRY RUN] ' if args.dry_run else ''}"
+              f"{'BUY' if sig.action == 'buy' else 'SELL'} "
+              f"{qty:.4f} {sig.symbol} @ ~{sig.price:.2f}")
+
+        if args.dry_run:
+            orders_submitted.append({"symbol": sig.symbol, "side": sig.action,
+                                     "qty": qty, "status": "dry_run"})
+        else:
+            result = client.submit_order(sig.symbol, qty, sig.action)
+            if "error" in result:
+                print(f"    [ERROR] {result['error']}")
+                orders_skipped.append((sig.symbol, result["error"]))
+            else:
+                print(f"    Order {result['order_id']} submitted — status={result['status']}")
+                orders_submitted.append(result)
+
+    if orders_skipped:
+        print(f"\nSkipped: {orders_skipped}")
+
+    print(f"\n✓ {len(orders_submitted)} order(s) submitted, {len(orders_skipped)} skipped.")
+
+    # ── 8. Log to Wiki/log.md ────────────────────────────────────────────
+    _append_log(strategy_name, params, signals, buying_power,
+                orders=orders_submitted, dry_run=args.dry_run)
+
+    return 0
+
+
+def _append_log(strategy: str, params: dict, signals, buying_power: float,
+                orders: list | None = None, dry_run: bool = False) -> None:
+    """Prepend a one-line summary entry to Wiki/log.md."""
+    if not _WIKI_LOG.exists():
+        return
+    date_str  = datetime.now().strftime("%Y-%m-%d")
+    mode      = "dry-run" if dry_run else "live-paper"
+    n_buy     = sum(1 for s in signals if s.action == "buy")
+    n_sell    = sum(1 for s in signals if s.action == "sell")
+    n_orders  = len(orders) if orders else 0
+    entry = (
+        f"\n## [{date_str}] Claude | executor | waldo-trader — "
+        f"{mode} {strategy} {n_buy}B/{n_sell}S signals → {n_orders} orders submitted\n"
+    )
+    existing = _WIKI_LOG.read_text()
+    _WIKI_LOG.write_text(entry + existing)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

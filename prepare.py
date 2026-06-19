@@ -44,7 +44,7 @@ class ExperimentResult:
     composite_score: float
     metadata: Dict
 
-def download_data(tickers: List[str], period: str = "2y") -> Dict:
+def download_data(tickers: List[str], period: str = "5y") -> Dict:
     """Download historical data for backtesting."""
     data = {}
     max_age_seconds = DATA_MAX_AGE_HOURS * 3600

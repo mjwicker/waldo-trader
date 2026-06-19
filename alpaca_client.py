@@ -10,7 +10,8 @@ from pathlib import Path
 import json
 from datetime import datetime
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import GetAssetsRequest
+from alpaca.trading.requests import GetAssetsRequest, MarketOrderRequest
+from alpaca.trading.enums import OrderSide, TimeInForce
 from rich.console import Console
 
 console = Console()
@@ -98,6 +99,77 @@ class AlpacaPaperClient:
         except Exception as e:
             console.print(f"[yellow]Could not fetch settled cash: {e}[/yellow]")
             return 0.0
+
+    def submit_order(self, symbol: str, qty: float, side: str,
+                     time_in_force: str = "day") -> dict:
+        """Submit a paper market order. Returns order dict or {"error": ...}."""
+        if not self.client:
+            return {"error": "Not connected"}
+        order_side = OrderSide.BUY if side.lower() == "buy" else OrderSide.SELL
+        request = MarketOrderRequest(
+            symbol=symbol,
+            qty=round(qty, 6),
+            side=order_side,
+            time_in_force=TimeInForce(time_in_force),
+        )
+        try:
+            order = self.client.submit_order(request)
+            return {
+                "order_id": str(order.id),
+                "symbol": order.symbol,
+                "qty": str(order.qty),
+                "side": str(order.side),
+                "status": str(order.status),
+                "submitted_at": str(order.submitted_at),
+            }
+        except Exception as e:
+            return {"error": str(e)}
+
+    def is_market_open(self) -> bool:
+        """Return True if the US stock market is currently open (Alpaca clock API).
+
+        Returns False on any API error — fail-safe means no trading on unknown state.
+        """
+        if not self.client:
+            return False
+        try:
+            clock = self.client.get_clock()
+            return bool(clock.is_open)
+        except Exception as e:
+            console.print(f"[yellow]Could not fetch market clock: {e}[/yellow]")
+            return False
+
+    def try_get_positions(self) -> tuple[bool, list]:
+        """Fetch open positions, distinguishing API failure from a genuinely flat account.
+
+        Returns (ok, positions_list).
+          ok=False  → API call failed; caller must treat as *unknown* state (not flat).
+          ok=True   → call succeeded; empty list means the account is flat.
+
+        The existing get_positions() swallows errors and returns [] for backward
+        compatibility with callers that don't care about the distinction.
+        """
+        if not self.client:
+            return (False, [])
+        try:
+            positions = self.client.get_all_positions()
+            return (True, [{
+                "symbol": p.symbol,
+                "qty": float(p.qty),
+                "market_value": float(p.market_value),
+                "avg_entry_price": float(p.avg_entry_price),
+                "unrealized_pl": float(p.unrealized_pl),
+            } for p in positions])
+        except Exception as e:
+            console.print(f"[red]Could not fetch positions: {e}[/red]")
+            return (False, [])
+
+    def get_position_qty(self, symbol: str) -> float:
+        """Return current held quantity for symbol (0.0 if not held)."""
+        for p in self.get_positions():
+            if p["symbol"] == symbol:
+                return float(p["qty"])
+        return 0.0
 
     def is_fractionable(self, symbol: str) -> bool:
         """Return True if the symbol supports fractional share orders on Alpaca."""

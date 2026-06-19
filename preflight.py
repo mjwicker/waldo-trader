@@ -188,6 +188,9 @@ def gate3_alpaca_active() -> tuple[bool, str]:
         account = client.get_account()
         # Use getattr to satisfy basedpyright — SDK returns TradeAccount | RawData union
         status = str(getattr(account, "status", "UNKNOWN"))
+        # SDK returns AccountStatus enum; str() gives "AccountStatus.ACTIVE" — strip prefix
+        if "." in status:
+            status = status.split(".")[-1]
         if status == "ACTIVE":
             return (True, "")
         return (False, f"Gate 3 FAIL: Alpaca account status = {status!r} (need ACTIVE)")
