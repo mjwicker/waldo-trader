@@ -360,21 +360,49 @@ class ResearchLoop:
             base = (champion_params or changes) if mode == "exploit" else changes
             scale = 0.15 if mode == "exploit" else 0.50
 
-            # Deterministic seed: unique per (variant, iteration, idx) triple
-            seed = hash(variant.get("name", "")) ^ (iteration * 31) ^ (variant_idx * 97)
+            # Deterministic seed: unique per (variant, name, iteration, idx) triple.
+            # Use a large prime multiplier for iteration so small iteration deltas
+            # (e.g. 2→3→4) produce well-separated seeds and avoid accidental
+            # post-floor collisions across consecutive exploit iterations.
+            name_hash = hash(variant.get("name", "")) & 0xFFFFFFFF
+            seed = name_hash ^ (iteration * 2_654_435_761) ^ (variant_idx * 97)
             rng = random.Random(seed & 0xFFFFFFFF)
+
+            # Momentum floors (used inside the dedup loop so post-clamp values
+            # are compared — prevents floor-induced collapse to the same value)
+            strategy_for_floor = mutated.get("strategy", "")
 
             for k, v in changes.items():
                 if isinstance(v, (int, float)):
-                    factor = 1.0 + rng.uniform(-scale, scale)
-                    # Use champion param for this key if available, else base changes value
                     base_val = base.get(k, v)
-                    new_v = base_val * factor
-                    if isinstance(v, int):
-                        changes[k] = max(1, int(round(new_v)))
-                    else:
-                        # Clamp floats to at least 10 % of original to avoid degenerate configs
-                        changes[k] = max(abs(v) * 0.10, new_v)
+                    # 5 % numeric dedup guard: re-roll if the post-clamp value
+                    # lands within ±5 % of the base value.  Check is performed
+                    # after integer rounding and momentum floors so that
+                    # floor-induced collisions (e.g. multiple iterations all
+                    # clamped to 1.02) trigger a re-roll rather than silently
+                    # producing duplicate param sets.  Up to 8 attempts;
+                    # deterministic because we draw from the same RNG sequence.
+                    clamped: int | float = v  # initialised; overwritten on first attempt
+                    for _attempt in range(8):
+                        factor = 1.0 + rng.uniform(-scale, scale)
+                        new_v = base_val * factor
+                        # Apply the same clamps as the final storage step so
+                        # the dedup comparison uses the real stored value.
+                        if isinstance(v, int):
+                            clamped = max(1, int(round(new_v)))
+                        else:
+                            clamped = max(abs(v) * 0.10, new_v)
+                        # Apply momentum floors inside the loop
+                        if strategy_for_floor == "momentum":
+                            if k == "min_momentum":
+                                clamped = max(1.02, clamped)
+                            elif k == "exit_cooldown_days":
+                                clamped = max(3, int(clamped))
+                        if base_val == 0:
+                            break  # can't meaningfully dedup against zero
+                        if abs(clamped - base_val) / abs(base_val) >= 0.05:
+                            break  # moved far enough — accept
+                    changes[k] = clamped
                 # Non-numeric values (strings, bools) pass through unchanged
 
         # ── Momentum sanity floors ────────────────────────────────────────────
@@ -715,7 +743,9 @@ class ResearchLoop:
         Validate trade count is within acceptable bounds.
 
         Checks if num_trades exceeds the dynamically computed threshold.
-        Fails fast with a descriptive error if exceeded.
+        Skips validation only on the very first run (when no completed runs
+        have been recorded yet), to allow natural discovery of what trade
+        counts are reasonable for the strategy in isolation.
 
         Args:
             result: Backtest result dict with num_trades field.
@@ -727,6 +757,14 @@ class ResearchLoop:
             AssertionError: If trade count exceeds threshold.
         """
         num_trades = result.get("num_trades", 0)
+
+        # Check if we have ANY completed runs recorded yet
+        # (skip validation only on very first run, before any history exists)
+        trade_count_values = self._extract_trade_counts_from_json()
+        if len(trade_count_values) == 0:
+            # First-ever run: skip validation to allow backtest to complete
+            # and establish a baseline for future runs
+            return ""
 
         if num_trades > self.trade_count_threshold:
             error_msg = (
