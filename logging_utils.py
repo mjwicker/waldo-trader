@@ -58,8 +58,8 @@ class WaldoTraderLogger:
     def warn(self, msg: str) -> None:
         self._logger.warning(msg)
 
-    def error(self, msg: str) -> None:
-        self._logger.error(msg)
+    def error(self, msg: str, exc_info: bool = False) -> None:
+        self._logger.error(msg, exc_info=exc_info)
 
     def close(self) -> None:
         """Close file handler and clean up."""
