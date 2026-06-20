@@ -67,14 +67,32 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
 # Defined here (not imported) to avoid a circular import — run_backtest_experiment
 # imports _run_real_backtest and _convert_yfinance_to_backtest_format from this module.
 
-def _composite_score(sharpe: float, max_drawdown_pct: float, profit_factor: float) -> float:
+def _composite_score(
+    sharpe: float,
+    max_drawdown_pct: float,
+    profit_factor: float,
+    weights: dict[str, float] | None = None,
+    win_rate: float = 0.0,
+    sortino: float | None = None,
+) -> float:
     """
-    Single target metric: sharpe * (1 - max_drawdown_fraction) * profit_factor
+    Composite score for a backtest result.
+
+    Default (no weights): sharpe * (1 - max_drawdown_fraction) * profit_factor
+
+    With weights dict (from variant config "changes.weights"): weighted sum of
+    normalized metric components. Each component is scaled to [0, 1] before
+    weighting so the weights are meaningful across metrics with different ranges.
+    Supported weight keys: "sharpe", "profit_factor", "win_rate",
+    "drawdown_penalty", "sortino". Unknown keys are silently ignored.
 
     Args:
         sharpe: Annualized Sharpe ratio.
         max_drawdown_pct: Max drawdown as a percentage (e.g. 12.5 = 12.5%).
         profit_factor: Total wins / total losses (0.0 if no losing trades).
+        weights: Optional dict mapping metric name → weight (should sum to ~1.0).
+        win_rate: Fraction of winning trades (0–1). Used only when weights provided.
+        sortino: Annualized Sortino ratio. Falls back to sharpe if None.
 
     Returns:
         Composite score >= 0.0. Returns 0.0 for degenerate inputs.
@@ -85,7 +103,23 @@ def _composite_score(sharpe: float, max_drawdown_pct: float, profit_factor: floa
     pf_capped = min(profit_factor, 10.0) if profit_factor != float("inf") else 10.0
     if pf_capped <= 0:
         return 0.0
-    return max(sharpe * (1.0 - dd_fraction) * pf_capped, 0.0)
+
+    if not weights:
+        # Default multiplicative formula — backward compatible.
+        return max(sharpe * (1.0 - dd_fraction) * pf_capped, 0.0)
+
+    # Weighted-sum path: normalize each metric to [0, 1] then apply weights.
+    # Sharpe/Sortino capped at 3.0 ("excellent" threshold); PF normalized to 10.
+    effective_sortino = sortino if sortino is not None else sharpe
+    components: dict[str, float] = {
+        "sharpe": min(max(sharpe, 0.0), 3.0) / 3.0,
+        "profit_factor": pf_capped / 10.0,
+        "win_rate": min(max(win_rate, 0.0), 1.0),
+        "drawdown_penalty": 1.0 - dd_fraction,
+        "sortino": min(max(effective_sortino, 0.0), 3.0) / 3.0,
+    }
+    score = sum(weights.get(k, 0.0) * v for k, v in components.items())
+    return max(score, 0.0)
 
 
 # ======================= REAL BACKTEST ENGINE =======================
@@ -777,8 +811,17 @@ class ResearchLoop:
 
         return ""
 
-    def _determine_status(self, result: Dict) -> str:
-        """Determine if result should be kept or discarded based on composite score."""
+    def _determine_status(
+        self, result: Dict, weights: dict[str, float] | None = None
+    ) -> str:
+        """Determine if result should be kept or discarded based on composite score.
+
+        Args:
+            result:  Backtest result dict.
+            weights: Optional scoring weights from variant config "changes.weights".
+                     When provided, _composite_score uses a normalized weighted-sum
+                     formula instead of the default multiplicative formula.
+        """
         if result.get("status") in ["timeout", "crash", "error"]:
             return "crash"
 
@@ -791,11 +834,14 @@ class ResearchLoop:
         if num_trades > 0 and win_rate == 0.0 and profit_factor == float("inf"):
             return "degenerate"
 
-        # Compute composite score for this result (same formula as autoresearch harness)
+        # Compute composite score — use variant weights when available.
         score = _composite_score(
             sharpe=result.get("sharpe", 0.0),
             max_drawdown_pct=result.get("max_drawdown", 0.0),
             profit_factor=result.get("profit_factor", 0.0),
+            weights=weights,
+            win_rate=win_rate,
+            sortino=result.get("sortino"),
         )
         result["composite_score"] = score
 
@@ -835,7 +881,9 @@ class ResearchLoop:
                 print(f"    ✗ {str(e)}")
                 return result
 
-            result["status"] = self._determine_status(result)
+            result["status"] = self._determine_status(
+                result, weights=variant.get("changes", {}).get("weights")
+            )
             result["elapsed_seconds"] = elapsed
             num_signals = len(result.get("trades", []))
             params_hash = result.get("params_hash", "unknown")
@@ -1020,7 +1068,9 @@ class ResearchLoop:
                 result["elapsed_seconds"] = elapsed
                 return result
 
-            result["status"] = self._determine_status(result)
+            result["status"] = self._determine_status(
+                result, weights=variant.get("changes", {}).get("weights")
+            )
             result["elapsed_seconds"] = elapsed
         else:
             result["status"] = "crash"
@@ -1082,7 +1132,9 @@ class ResearchLoop:
                 result["elapsed_seconds"] = elapsed
                 return result
 
-            result["status"] = self._determine_status(result)
+            result["status"] = self._determine_status(
+                result, weights=variant.get("changes", {}).get("weights")
+            )
             result["elapsed_seconds"] = elapsed
         else:
             result["status"] = "crash"
