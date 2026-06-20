@@ -53,6 +53,7 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "rsi_period", "rsi_oversold", "rsi_overbought", "bb_length", "bb_std",
         "macd_fast", "macd_slow", "macd_signal",
         "stop_loss_percent", "take_profit_percent",
+        "volume_confirmation", "min_volume_ratio", "volume_window",
     },
     "momentum": {
         "fast_ma", "slow_ma", "momentum_period", "min_momentum",
@@ -183,6 +184,9 @@ def _build_strategy_instance(variant_config: Dict):
             "macd_signal": changes.get("macd_signal", 9),
             "stop_loss_percent": changes.get("stop_loss_percent", 5.0),
             "take_profit_percent": changes.get("take_profit_percent", 8.0),
+            "volume_confirmation": changes.get("volume_confirmation", False),
+            "min_volume_ratio": changes.get("min_volume_ratio", 1.5),
+            "volume_window": changes.get("volume_window", 20),
         }
         return MeanReversionStrategy(config)
 

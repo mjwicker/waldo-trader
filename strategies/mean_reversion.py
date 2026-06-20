@@ -23,6 +23,9 @@ class MeanReversionStrategy(BaseStrategy):
         self.macd_signal = config.get("macd_signal", 9)
         self.stop_loss_percent = config.get("stop_loss_percent", 5.0)
         self.take_profit_percent = config.get("take_profit_percent", 8.0)
+        self.volume_confirmation = config.get("volume_confirmation", False)
+        self.min_volume_ratio = config.get("min_volume_ratio", 1.5)
+        self.volume_window = config.get("volume_window", 20)
 
     def _compute_rsi(self, prices: List[float], period: int = 14) -> float:
         """Compute RSI manually using pure Python/pandas."""
@@ -92,8 +95,21 @@ class MeanReversionStrategy(BaseStrategy):
             # BB position: price near or below lower band suggests oversold
             near_lower_band = current_price <= bb_lower * 1.02
             
+            # Volume confirmation filter (optional, controlled by volume_confirmation flag)
+            volume_ok = True
+            if self.volume_confirmation:
+                volumes = data.get("volumes")
+                if volumes and len(volumes) >= self.volume_window + 1:
+                    vol_series = pd.Series(volumes)
+                    avg_volume = vol_series.iloc[-(self.volume_window + 1):-1].mean()
+                    current_volume = volumes[-1]
+                    volume_ok = (avg_volume > 0) and (current_volume >= self.min_volume_ratio * avg_volume)
+                else:
+                    # Insufficient volume history — skip buy signal when confirmation is required
+                    volume_ok = False
+
             # Buy when oversold + near lower BB (trend_bullish now optional to avoid zero signals)
-            if rsi < self.rsi_oversold and near_lower_band and position == 0:
+            if rsi < self.rsi_oversold and near_lower_band and volume_ok and position == 0:
                 signals.append(TradeSignal(
                     symbol=symbol,
                     action="buy",
