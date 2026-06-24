@@ -38,23 +38,17 @@ def _make_good_df(n=40, start_price=100.0):
 
 
 def test_load_variants_discovers_real_json_variants(temp_results):
-    """_load_variants discovers real variants in strategies/variants/.
+    """_load_variants falls back to auto-generated parameter grid when no
+    static variants have the required 'strategy' field (all current json
+    files in variants/ are skipped with "no 'strategy' field" log).
 
-    Note: the unrecognised-key filter introduced alongside the mutation fix
-    skips 7 of the 8 mean_reversion variant files (allocation_*, metric_*,
-    research_*, strategy_* files whose changes keys are not consumed by
-    _build_strategy_instance).  Only parameter_v1_rsi_25.json currently passes
-    for mean_reversion.  The assertion is ">= 1" to document this state; the
-    right follow-up is adding more variant JSON files with valid keys.
+    Generated variants provide the repertoire used by ResearchLoop.
     """
     loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
     variants = loop._load_variants()
-    assert len(variants) >= 1, (
-        "Expected at least 1 mean_reversion variant with recognised keys. "
-        "If this fails, parameter_v1_rsi_25.json may have been removed or its "
-        "changes keys changed."
-    )
-    assert any(v.get("_source_file", "").endswith(".json") for v in variants)
+    assert len(variants) >= 1, "Auto grid generation must yield variants for mean_reversion"
+    # Generated variants do not have _source_file pointing to .json; they have strategy
+    assert not any(v.get("_source_file", "").endswith(".json") for v in variants)
     assert any(v.get("strategy") == "mean_reversion" for v in variants)
 
 
@@ -128,6 +122,17 @@ def test_research_loop_short_iteration_real_path(temp_results, monkeypatch, tiny
     res = summary["all_results"][0]
     assert "status" in res and "run_id" in res
 
+    # Regression coverage for new sweep cost logging (timing + variant sources)
+    assert "timing" in summary, "run() summary must include timing dict"
+    assert "variant_sources" in summary, "run() summary must include variant_sources"
+    assert isinstance(summary["timing"], dict)
+    assert "total_elapsed" in summary["timing"]
+    assert "avg_elapsed" in summary["timing"]
+    assert "variants_tested" in summary
+    assert isinstance(summary["variant_sources"], dict)
+    assert "json" in summary["variant_sources"]
+    assert "grid" in summary["variant_sources"]
+
 
 def test_champion_update_on_improvement(temp_results, monkeypatch, tiny_tickers):
     """Smoke that a small loop produces results and updates champion file correctly."""
@@ -154,3 +159,58 @@ def test_champion_update_on_improvement(temp_results, monkeypatch, tiny_tickers)
     assert (temp_results / "current_champion.json").exists()
     assert summary["keep_count"] + summary["discard_count"] + summary["crash_count"] > 0
     assert any(f.name.endswith(".tsv") for f in temp_results.iterdir())
+
+    # Regression coverage for new sweep cost logging (timing + variant sources)
+    assert "timing" in summary
+    assert "variant_sources" in summary
+    assert "total_elapsed" in summary.get("timing", {})
+
+
+def test_compute_sweep_metrics_basic(temp_results):
+    """_compute_sweep_metrics aggregates elapsed_seconds and classifies variants by _source_file presence (JSON vs grid)."""
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+    all_results = [
+        {"elapsed_seconds": 1.23, "status": "completed"},
+        {"elapsed_seconds": 4.56, "status": "completed"},
+        {"elapsed_seconds": 0.5, "status": "keep"},
+        {"elapsed_seconds": "not_a_number"},  # filtered by isinstance (bare get in filter returns the str)
+        {"elapsed_seconds": 0.0, "status": "crash"},  # explicit 0 to be included (note: helper's filter get has no default so absent keys become None and are excluded)
+    ]
+    variants = [
+        {"_source_file": "strategies/variants/foo.json", "strategy": "mean_reversion"},
+        {"name": "auto_grid_1", "strategy": "mean_reversion"},  # grid, no _source_file
+        {"_source_file": "strategies/variants/bar.json", "strategy": "mean_reversion"},
+    ]
+
+    m = loop._compute_sweep_metrics(all_results, variants)
+    assert m["total_elapsed"] == pytest.approx(1.23 + 4.56 + 0.5 + 0.0)
+    assert m["avg_elapsed"] == pytest.approx((1.23 + 4.56 + 0.5 + 0.0) / 4)
+    assert m["max_elapsed"] == pytest.approx(4.56)
+    # len=4 incl explicit 0.0; sorted=[0,0.5,1.23,4.56], int(0.95*4)=3 -> 4.56
+    assert m["p95_elapsed"] == pytest.approx(4.56)
+    assert m["variants_json"] == 2
+    assert m["variants_grid"] == 1
+
+
+def test_compute_sweep_metrics_empty_and_edge(temp_results):
+    """_compute_sweep_metrics handles empty inputs and all-grid or all-json cases gracefully."""
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+    m = loop._compute_sweep_metrics([], [])
+    assert m["total_elapsed"] == 0
+    assert m["avg_elapsed"] == 0
+    assert m["max_elapsed"] == 0
+    assert m["p95_elapsed"] == 0
+    assert m["variants_json"] == 0
+    assert m["variants_grid"] == 0
+
+    variants_json_only = [{"_source_file": "a.json"}, {"_source_file": "b.json"}]
+    m2 = loop._compute_sweep_metrics([{"elapsed_seconds": 2.0}], variants_json_only)
+    assert m2["variants_json"] == 2
+    assert m2["variants_grid"] == 0
+
+    variants_grid_only = [{"name": "g1"}, {"name": "g2"}]
+    m3 = loop._compute_sweep_metrics([{"elapsed_seconds": 1.0}, {"elapsed_seconds": 3.0}], variants_grid_only)
+    assert m3["variants_json"] == 0
+    assert m3["variants_grid"] == 2

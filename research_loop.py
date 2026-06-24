@@ -663,6 +663,28 @@ class ResearchLoop:
             self.market_data.update(download_data(STABLE_TICKERS))
         return self.market_data
     
+    def _compute_sweep_metrics(self, all_results: list, variants: list) -> dict:
+        """Compute elapsed time aggregates and variant source composition for a sweep.
+
+        Used to surface duration creep, slow backtests, and grid size explosions
+        in structured summaries and wiki audit lines.
+        """
+        elapsed = [r.get("elapsed_seconds", 0.0) for r in all_results if isinstance(r.get("elapsed_seconds"), (int, float))]
+        total = sum(elapsed)
+        avg = total / len(elapsed) if elapsed else 0
+        max_e = max(elapsed) if elapsed else 0
+        p95 = sorted(elapsed)[int(0.95 * len(elapsed))] if elapsed else 0
+        json_cnt = sum(1 for v in variants if v.get("_source_file"))
+        grid_cnt = len(variants) - json_cnt
+        return {
+            "total_elapsed": total,
+            "avg_elapsed": avg,
+            "max_elapsed": max_e,
+            "p95_elapsed": p95,
+            "variants_json": json_cnt,
+            "variants_grid": grid_cnt,
+        }
+    
     def _append_index_row(self, result: Dict[str, Any]) -> None:
         """Append a compact summary row to the per-session JSONL index.
 
@@ -1004,12 +1026,17 @@ class ResearchLoop:
                 )
                 self._update_champion(best)
 
+        # Compute sweep cost metrics (elapsed + variant composition) for observability
+        metrics = self._compute_sweep_metrics(all_results, variants)
+
         # Return summary
         summary = {
             "session_id": self.session_id,
             "strategy": self.strategy_name,
             "total_runs": self.runs,
             "variants_tested": len(variants),
+            "variant_sources": {"json": metrics["variants_json"], "grid": metrics["variants_grid"]},
+            "timing": metrics,
             "all_results": all_results,
             "keep_count": keep_count,
             "discard_count": discard_count,
@@ -1299,6 +1326,10 @@ class ResearchLoop:
                 )
                 self._update_champion(best)
 
+        # Compute sweep cost metrics using the per-family variant lists (identical to run())
+        variants = momentum_variants + mean_rev_variants
+        metrics = self._compute_sweep_metrics(all_results, variants)
+
         summary = {
             "session_id": self.session_id,
             "mode": "per_candidate",
@@ -1306,7 +1337,9 @@ class ResearchLoop:
             "momentum_portfolio": list(momentum_portfolio.keys()),
             "mean_rev_portfolio": list(mean_rev_portfolio.keys()),
             "total_runs": self.runs,
-            "variants_tested": len(momentum_variants) + len(mean_rev_variants),
+            "variants_tested": len(variants),
+            "variant_sources": {"json": metrics["variants_json"], "grid": metrics["variants_grid"]},
+            "timing": metrics,
             "all_results": all_results,
             "keep_count": keep_count,
             "discard_count": discard_count,
@@ -1399,6 +1432,24 @@ class ResearchLoop:
             print(f"  Max Trades: {trades_max}")
             print(f"  Avg Trades: {trades_mean:.1f}")
 
+        # Timing / Sweep Cost (inserted after Trade Volume Stats, before Anomalies)
+        timing = summary.get("timing", {}) or {}
+        sources = summary.get("variant_sources", {}) or {}
+        total_b = len(all_results)
+        tot_e = timing.get("total_elapsed", 0.0)
+        avg_e = timing.get("avg_elapsed", 0.0)
+        max_e = timing.get("max_elapsed", 0.0)
+        p95_e = timing.get("p95_elapsed", 0.0)
+        v_m = summary.get("variants_tested", 0)
+        v_a = sources.get("json", 0)
+        v_b = sources.get("grid", 0)
+        print("\nTiming / Sweep Cost:")
+        print(f"  Total backtests: {total_b}")
+        print(f"  Total elapsed: {tot_e:.1f}s")
+        print(f"  Avg per backtest: {avg_e:.1f}s")
+        print(f"  Max: {max_e:.1f}s   p95: {p95_e:.1f}s")
+        print(f"  Variants: {v_m} (JSON files: {v_a}, auto-generated grid: {v_b})")
+
         # Anomaly flags
         anomalies = []
 
@@ -1462,12 +1513,20 @@ class ResearchLoop:
         strategy = summary.get("strategy", "unknown")
         num_runs = summary.get("total_runs", 0)
 
+        # Extract new sweep cost fields (graceful fallback if absent)
+        variants = summary.get("variants_tested", 0)
+        sources = summary.get("variant_sources", {}) or {}
+        grid_g = sources.get("grid", 0)
+        timing = summary.get("timing", {}) or {}
+        avg_el = timing.get("avg_elapsed", 0.0)
+        tot_el = timing.get("total_elapsed", 0.0)
+
         # Format log line
         today = datetime.now().strftime("%Y-%m-%d")
         log_line = (
             f"## [{today}] waldo-trader | backtest | sweep — "
             f"strategy: {strategy}, runs: {num_runs}, best_sharpe: {best_sharpe:.2f}, "
-            f"avg_trades: {avg_trades:.0f}, status: {status}\n"
+            f"avg_trades: {avg_trades:.0f}, variants: {variants} (grid:{grid_g}), avg_elapsed: {avg_el:.1f}s, total_elapsed: {tot_el:.1f}s, status: {status}\n"
         )
 
         # Prepend to top of Wiki/log.md (newest first)

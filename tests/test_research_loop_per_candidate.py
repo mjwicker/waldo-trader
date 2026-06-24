@@ -63,6 +63,11 @@ def test_run_per_candidate_returns_dict_with_regimes(temp_results, monkeypatch, 
     assert isinstance(summary["regimes"], dict)
     assert all(k in minimal_tickers for k in summary["regimes"].keys())
 
+    # Regression for sweep cost logging augmentation in per-candidate path
+    assert "timing" in summary
+    assert "variant_sources" in summary
+    assert summary.get("variants_tested", 0) >= 0
+
 
 def test_run_per_candidate_regimes_are_valid(temp_results, monkeypatch, minimal_tickers):
     """Regime values must be 'trending' or 'ranging'."""
@@ -102,6 +107,11 @@ def test_run_per_candidate_returns_metrics(temp_results, monkeypatch, minimal_ti
     assert "crash_count" in summary
     assert "all_results" in summary
     assert isinstance(summary["all_results"], list)
+
+    # Regression coverage for sweep cost logging in run_per_candidate
+    assert "timing" in summary
+    assert "variant_sources" in summary
+    assert "variants_tested" in summary
 
 
 def test_run_per_candidate_counts_sum(temp_results, monkeypatch, minimal_tickers):

@@ -47,6 +47,10 @@ class TestLogToWiki:
             ],
             "strategy": "mean_reversion",
             "total_runs": 2,
+            # Include new fields for augmented wiki line format
+            "variants_tested": 5,
+            "variant_sources": {"json": 2, "grid": 3},
+            "timing": {"total_elapsed": 12.34, "avg_elapsed": 2.468, "max_elapsed": 5.0, "p95_elapsed": 4.5, "variants_json": 2, "variants_grid": 3},
         }
 
         with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
@@ -64,12 +68,16 @@ class TestLogToWiki:
         assert log_line.startswith("## ["), "Log line must start with '## ['"
         assert "] waldo-trader | backtest | sweep —" in log_line, "Log line must contain category and separator"
 
-        # Verify all required fields are present
+        # Verify all required fields are present (original + new sweep cost fields)
         assert "strategy: mean_reversion" in log_line, "Strategy field missing"
         assert "runs: 2" in log_line, "Runs field missing"
         assert "best_sharpe:" in log_line, "best_sharpe field missing"
         assert "avg_trades:" in log_line, "avg_trades field missing"
         assert "status:" in log_line, "status field missing"
+        # New fields per spec
+        assert "variants: 5 (grid:3)" in log_line, "variants/grid field missing from wiki log"
+        assert "avg_elapsed:" in log_line and "s" in log_line.split("avg_elapsed:")[1][:10], "avg_elapsed field missing"
+        assert "total_elapsed:" in log_line and "s" in log_line.split("total_elapsed:")[1][:10], "total_elapsed field missing"
 
         # Extract and verify date format
         date_match = log_line[3:13]  # Extract [YYYY-MM-DD]
@@ -309,3 +317,45 @@ class TestLogToWiki:
 
         content = temp_wiki_log.read_text()
         assert "status: ALERT" in content, "Degenerate results should trigger ALERT status"
+
+
+    def test_log_line_includes_sweep_cost_fields(self, temp_results, temp_wiki_log):
+        """Wiki log line must include the new variants/grid/elapsed fields (graceful when timing absent)."""
+        loop = ResearchLoop(strategy_name="mean_reversion", runs=3, output_dir=temp_results)
+
+        summary = {
+            "all_results": [
+                {"status": "completed", "sharpe": 1.0, "num_trades": 10, "elapsed_seconds": 1.5},
+                {"status": "completed", "sharpe": 1.2, "num_trades": 20, "elapsed_seconds": 2.5},
+            ],
+            "strategy": "momentum",
+            "total_runs": 3,
+            "variants_tested": 4,
+            "variant_sources": {"json": 1, "grid": 3},
+            "timing": {"total_elapsed": 4.0, "avg_elapsed": 2.0, "variants_json": 1, "variants_grid": 3},
+        }
+
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary)
+
+        content = temp_wiki_log.read_text()
+        # per extended format in _log_to_wiki
+        assert "variants: 4 (grid:3)" in content
+        assert "avg_elapsed: 2.0s" in content
+        assert "total_elapsed: 4.0s" in content
+        assert "status: OK" in content
+
+        # Also verify graceful fallback when fields absent (should not crash, defaults applied)
+        summary2 = {
+            "all_results": [{"status": "completed", "sharpe": 0.5, "num_trades": 5}],
+            "strategy": "mean_reversion",
+            "total_runs": 1,
+            # deliberately no variants/timing
+        }
+        temp_wiki_log.write_text("")  # reset
+        with patch("research_loop.WIKI_LOG_PATH", temp_wiki_log):
+            loop._log_to_wiki(summary2)
+        content2 = temp_wiki_log.read_text()
+        assert "variants: 0 (grid:0)" in content2
+        assert "avg_elapsed: 0.0s" in content2
+        assert "total_elapsed: 0.0s" in content2
