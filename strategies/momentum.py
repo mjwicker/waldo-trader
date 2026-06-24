@@ -2,6 +2,7 @@ from .base import BaseStrategy, TradeSignal
 from datetime import datetime
 from typing import List, Dict
 import pandas as pd
+from trading_calendar import trading_days_since
 
 
 class MomentumStrategy(BaseStrategy):
@@ -62,18 +63,17 @@ class MomentumStrategy(BaseStrategy):
             fast = self._ema(prices, self.fast_ma)
             slow = self._sma(prices, self.slow_ma)
             vol_sma = self._sma(volumes, self.volume_sma_period) if volumes else 1.0
-            atr = self._atr(prices, self.atr_period)
 
             volume_confirmed = current_volume > vol_sma
 
             recent_low = min(prices[-self.momentum_period:])
             position = self.get_position(symbol)
 
-            # Check if in cooldown period after recent exit (use bar_time for sim correctness)
+            # Check if in cooldown period after recent exit (use trading-day-aware delta)
             cooldown_elapsed = True
             if symbol in self.last_exit_time:
-                days_since_exit = (bar_time - self.last_exit_time[symbol]).days
-                cooldown_elapsed = days_since_exit >= self.exit_cooldown_days
+                trading_days_since_exit = trading_days_since(self.last_exit_time[symbol], bar_time)
+                cooldown_elapsed = trading_days_since_exit >= self.exit_cooldown_days
 
             if fast > slow and current_price > recent_low * self.min_momentum and position == 0 and cooldown_elapsed:
                 reason = f"MA crossover + momentum (fast={fast:.2f} > slow={slow:.2f})"

@@ -7,10 +7,16 @@ position-tracking desync that caused every backtest to produce only buy trades
 with win_rate=0 and profit_factor=inf.
 
 Marked @pytest.mark.slow: runs under `pytest -m slow` or the full orchestrator
-sweep.  Runtime: ~20–60s depending on hardware.
+sweep.
+
+Includes an internal timeout (fail-fast) so a slow run does not hang the
+orchestrator. The proper fix for chronic timeouts is to address root causes
+(variant volume in runs=1, per-bar costs in backtest, etc.) rather than
+deselecting the test.
 """
 
 import math
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 import pytest
@@ -38,7 +44,20 @@ def test_real_pipeline_produces_round_trips(isolated_results):
         output_dir=isolated_results,
     )
 
-    summary = loop.run()
+    # Guard against hangs: the test must complete in bounded time even if
+    # variant count or per-backtest work is high. This is the "fail fast"
+    # option from the original task (instead of blanket deselecting the test).
+    TEST_TIMEOUT_SECONDS = 300  # 5 minutes for the full smoke guard
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(loop.run)
+        try:
+            summary = future.result(timeout=TEST_TIMEOUT_SECONDS)
+        except TimeoutError:
+            pytest.fail(
+                f"test_real_pipeline_produces_round_trips exceeded {TEST_TIMEOUT_SECONDS}s "
+                "(see research_loop.py BACKTEST_TIMEOUT_SECONDS and variant loading). "
+                "This should be investigated as a performance regression rather than skipped."
+            )
 
     all_results = summary["all_results"]
     assert all_results, "ResearchLoop produced no results at all"

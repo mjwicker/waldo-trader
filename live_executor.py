@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 """
-WaldoTrader daily market-close executor.
+WaldoTrader phased executor (supports multiple runs per day).
 
 Loads the current champion config, classifies each symbol's market regime
 (trending → momentum strategy, ranging → mean-reversion strategy), runs
-end-of-day signals against the full price history, and submits paper orders
-to Alpaca.
+signals against the price history, and submits paper orders to Alpaca.
 
-Intended to run once per trading day at ~3:50pm ET via cron (before close so
-market orders fill same session). Skips automatically on holidays via Alpaca
-market-clock check.
+Supports running at the **beginning** (open ~9:30), **middle** (~12:30), and **end**
+(close ~16:50) of the trading day for better responsiveness to daily fluctuations.
+
+Holiday handling: On holidays (detected via Alpaca clock), we still compute and
+log the intended signals for performance/position monitoring (heartbeat continues),
+but skip actual order submission. Use --force to override on holidays if needed.
+
+Intended to be scheduled ~3x on weekdays via crontab (update your crontab; no auto-install yet like research):
+  30 9 * * 1-5  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python live_executor.py --phase open
+  30 12 * * 1-5 cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python live_executor.py --phase mid
+  50 16 * * 1-5 cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python live_executor.py --phase close
+  # Holidays: signals for monitoring are still computed and logged (see holiday handling below)
+
+The daily_deploy_rate and strategy cooldowns (e.g. exit_cooldown_days) still govern
+overall frequency to avoid violating holding/trade rules.
 
 Usage:
-    python live_executor.py              # full run with all preflight gates
-    python live_executor.py --dry-run    # compute signals, print, no orders
-    python live_executor.py --force      # skip market-hours gate (after close)
+    python live_executor.py --phase close
+    python live_executor.py --phase open --dry-run
+    python live_executor.py --force               # for after-hours or holiday override
 """
 
 from __future__ import annotations
@@ -22,8 +33,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime, timezone
+import faulthandler
+from datetime import datetime
 from pathlib import Path
+
+# Enable faulthandler early for better segfault diagnostics (especially in cron runs)
+faulthandler.enable()
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -41,12 +56,13 @@ _LOG_DIR.mkdir(exist_ok=True)
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(_REPO))
 
-from prepare import download_data, GROWTH_TICKERS, STABLE_TICKERS
-from regime_classifier import classify_candidates, strategy_family_for_regime
-from strategies.momentum import MomentumStrategy
-from strategies.mean_reversion import MeanReversionStrategy
-from alpaca_client import AlpacaPaperClient
-from preflight import run_gates
+from prepare import download_data, GROWTH_TICKERS, STABLE_TICKERS  # noqa: E402
+from regime_classifier import classify_candidates, strategy_family_for_regime  # noqa: E402
+from strategies.momentum import MomentumStrategy  # noqa: E402
+from strategies.mean_reversion import MeanReversionStrategy  # noqa: E402
+from alpaca_client import AlpacaPaperClient  # noqa: E402
+from preflight import run_gates  # noqa: E402
+from trading_calendar import is_trading_day  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -111,22 +127,27 @@ def compute_qty(buying_power: float, price: float, num_signals: int) -> float:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="WaldoTrader live executor")
+    parser = argparse.ArgumentParser(description="WaldoTrader phased live executor (open/mid/close)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Compute signals and print; skip order submission")
     parser.add_argument("--force", action="store_true",
                         help="Skip market-hours gate (use for manual after-close runs)")
+    parser.add_argument("--phase", choices=["open", "mid", "close"], default="close",
+                        help="Execution phase: 'open' (beginning of day), 'mid' (middle), 'close' (end of day / market close)")
     args = parser.parse_args()
 
     print(f"\n{'='*60}")
     print(f"WaldoTrader Live Executor — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"Mode: {'DRY RUN' if args.dry_run else 'LIVE PAPER'}")
+    print(f"Mode: {'DRY RUN' if args.dry_run else 'LIVE PAPER'}  Phase: {args.phase.upper()}")
     print(f"{'='*60}\n")
 
     # ── 1. Preflight gates ───────────────────────────────────────────────
     print("Running preflight gates...")
+    # For close phase we want to allow after-hours/holiday runs for monitoring,
+    # so treat close phase like --force for the market hours gate.
+    effective_skip_market = args.force or (args.phase == "close")
     passed, message = run_gates(
-        skip_market_hours=args.force,
+        skip_market_hours=effective_skip_market,
         skip_alpaca=args.dry_run,
     )
     if message:
@@ -175,6 +196,7 @@ def main() -> int:
     client: AlpacaPaperClient | None = None
     buying_power = 0.0
     current_positions: dict[str, float] = {}
+    market_open = True  # default for dry-run; real value set below for live
 
     if not args.dry_run:
         client = AlpacaPaperClient()
@@ -182,11 +204,16 @@ def main() -> int:
             print("[ERROR] Could not connect to Alpaca. Use --dry-run to test offline.")
             return 1
 
-        # Market-calendar guard — no-op on holidays and unexpected closures
-        if not client.is_market_open():
-            print("[SKIP] Market is closed right now (holiday or after-hours). No orders submitted.")
-            _append_log("skipped", {}, [], buying_power=0.0, dry_run=False)
-            return 0
+        # Market guard - now always compute signals for monitoring on holidays.
+        # We still fetch positions/buying_power, generate intended trades, log them,
+        # but only submit orders if market is open (or --force).
+        market_open = client.is_market_open()
+        if not market_open:
+            # Use trading calendar to distinguish holidays from after-hours
+            now = datetime.now()
+            is_holiday = not is_trading_day(now.date())
+            reason = "holiday" if is_holiday else "after-hours/weekend"
+            print(f"[INFO] Market is closed ({reason}). Computing signals for performance/position monitoring but will skip actual order submission (use --force to override).")
 
         account = client.get_account()
         if "error" in account:
@@ -263,7 +290,7 @@ def main() -> int:
 
     if not signals:
         print("No signals today. Nothing to submit.")
-        _append_log(strategy_name, params, signals, buying_power, dry_run=args.dry_run)
+        _append_log(strategy_name, params, signals, buying_power, dry_run=args.dry_run, phase=args.phase)
         return 0
 
     # ── 7. Size and submit orders ────────────────────────────────────────
@@ -287,9 +314,15 @@ def main() -> int:
               f"{'BUY' if sig.action == 'buy' else 'SELL'} "
               f"{qty:.4f} {sig.symbol} @ ~{sig.price:.2f}")
 
+        should_submit = not args.dry_run and (market_open or args.force)
+
         if args.dry_run:
             orders_submitted.append({"symbol": sig.symbol, "side": sig.action,
                                      "qty": qty, "status": "dry_run"})
+        elif not should_submit:
+            reason = "holiday" if not market_open else "after-hours"
+            print(f"    [SKIP - {reason}] Market closed - monitoring only, no order submitted")
+            orders_skipped.append((sig.symbol, f"market closed ({reason})"))
         else:
             result = client.submit_order(sig.symbol, qty, sig.action)
             if "error" in result:
@@ -306,13 +339,13 @@ def main() -> int:
 
     # ── 8. Log to Wiki/log.md ────────────────────────────────────────────
     _append_log(strategy_name, params, signals, buying_power,
-                orders=orders_submitted, dry_run=args.dry_run)
+                orders=orders_submitted, dry_run=args.dry_run, phase=args.phase)
 
     return 0
 
 
 def _append_log(strategy: str, params: dict, signals, buying_power: float,
-                orders: list | None = None, dry_run: bool = False) -> None:
+                orders: list | None = None, dry_run: bool = False, phase: str = "close") -> None:
     """Prepend a one-line summary entry to Wiki/log.md."""
     if not _WIKI_LOG.exists():
         return
@@ -323,7 +356,7 @@ def _append_log(strategy: str, params: dict, signals, buying_power: float,
     n_orders  = len(orders) if orders else 0
     entry = (
         f"\n## [{date_str}] Claude | executor | waldo-trader — "
-        f"{mode} {strategy} {n_buy}B/{n_sell}S signals → {n_orders} orders submitted\n"
+        f"{mode} {phase} {strategy} {n_buy}B/{n_sell}S signals → {n_orders} orders submitted\n"
     )
     existing = _WIKI_LOG.read_text()
     _WIKI_LOG.write_text(entry + existing)

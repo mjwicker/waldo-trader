@@ -18,6 +18,7 @@ import argparse
 from strategies.base import BaseStrategy, TradeSignal
 from alpaca_client import AlpacaPaperClient
 from logging_utils import WaldoTraderLogger
+from trading_calendar import is_trading_day
 
 logger = WaldoTraderLogger("backtest")
 
@@ -407,8 +408,19 @@ class Backtester:
                 )
             ]
 
-        # Iterate through time bars
-        for i, timestamp in enumerate(all_timestamps):
+        # Pre-filter to trading days only (one pass). Avoids calling is_trading_day
+        # on every bar inside the hot loop and skips all work for weekends/holidays.
+        # This was a major source of overhead after trading_calendar was wired in.
+        trading_bars = [
+            (orig_i, ts)
+            for orig_i, ts in enumerate(all_timestamps)
+            if is_trading_day(ts)
+        ]
+
+        # Iterate only trading bars. Use orig_i for data slicing (prices lists are
+        # aligned to the original all_timestamps).
+        for bar_idx, (i, timestamp) in enumerate(trading_bars):
+
             # Build market data for this timestep
             market_data = {}
             for symbol, data in historical_data.items():

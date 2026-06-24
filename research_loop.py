@@ -298,18 +298,34 @@ class ResearchLoop:
     and logs results for human review.
     """
 
+    # ── Run-time guard constants ──────────────────────────────────────────
+    _DEFAULT_MAX_RUNS = 50        # hard cap for --runs in full mode
+    _DEFAULT_MAX_GRID = 200       # max auto-generated grid variants
+
     def __init__(
         self,
         strategy_name: str = DEFAULT_STRATEGY,
         runs: int = 10,
         champion_threshold: float = 0.0,
-        output_dir: Path = RESULTS_DIR
+        output_dir: Path = RESULTS_DIR,
+        max_runs: int = _DEFAULT_MAX_RUNS,
+        max_grid_variants: int = _DEFAULT_MAX_GRID,
     ):
         self.strategy_name = strategy_name
-        self.runs = runs
+        self._max_grid_variants = max_grid_variants
         self.champion_threshold = champion_threshold
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True, parents=True)
+
+        # Cap runs to prevent duration creep from high --runs values
+        if runs > max_runs:
+            print(
+                f"WARNING: --runs={runs} exceeds max_runs cap of {max_runs}. "
+                f"Capping at {max_runs} runs to prevent duration creep."
+            )
+            self.runs = max_runs
+        else:
+            self.runs = runs
 
         # State
         self.champion_score = self._load_champion_score()
