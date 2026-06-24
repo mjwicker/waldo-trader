@@ -54,6 +54,8 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "macd_fast", "macd_slow", "macd_signal",
         "stop_loss_percent", "take_profit_percent",
         "volume_confirmation", "min_volume_ratio", "volume_window",
+        # Multi-timeframe alignment (TR-F3)
+        "multi_timeframe", "timeframes",
     },
     "momentum": {
         "fast_ma", "slow_ma", "momentum_period", "min_momentum",
@@ -187,6 +189,9 @@ def _build_strategy_instance(variant_config: Dict):
             "volume_confirmation": changes.get("volume_confirmation", False),
             "min_volume_ratio": changes.get("min_volume_ratio", 1.5),
             "volume_window": changes.get("volume_window", 20),
+            # Multi-timeframe alignment (TR-F3)
+            "multi_timeframe": changes.get("multi_timeframe", False),
+            "timeframes": changes.get("timeframes", ["daily"]),
         }
         return MeanReversionStrategy(config)
 
@@ -590,10 +595,49 @@ class ResearchLoop:
             except Exception as e:
                 print(f"Warning: Could not load {variant_file}: {e}")
 
-        # If no variants found, generate a parameter grid for testing
+        # ── Grid-fallback guard ─────────────────────────────────────────
+        # Separate two cases:
+        #   A) No JSON files exist at all        → controlled grid generation
+        #   B) JSON files exist but none passed   → warn + minimal fallback
+        #      (prevents 3888-variant grid explosion when all files have
+        #       zero recognized parameter keys)
         if not variants:
-            print(f"No variants found for strategy '{self.strategy_name}', generating parameter grid")
-            variants = self._create_default_variants()
+            files_found = list(VARIANTS_DIR.glob("*.json"))
+            if files_found:
+                print(
+                    f"WARNING: {len(files_found)} JSON variant files found in "
+                    f"{VARIANTS_DIR} but NONE passed filtering for "
+                    f"'{self.strategy_name}'. All were either missing "
+                    f"'strategy' field or had zero recognized parameter keys. "
+                    f"Using baseline defaults only — grid generation suppressed "
+                    f"to prevent duration creep."
+                )
+                # Return a single baseline variant instead of an exploding grid
+                variants = [{
+                    "name": f"{self.strategy_name}_baseline_fallback",
+                    "strategy": self.strategy_name,
+                    "changes": {},
+                    "description": (
+                        "Minimal fallback variant — no recognized JSON "
+                        "variants were found; grid generation suppressed."
+                    ),
+                }]
+            else:
+                # No files at all — generate a controlled parameter grid
+                print(
+                    f"No variant files found for '{self.strategy_name}', "
+                    f"generating parameter grid (max {self._max_grid_variants})"
+                )
+                variants = self._create_default_variants()
+
+                # ── Grid cap enforcement ──────────────────────────────────
+                if len(variants) > self._max_grid_variants:
+                    print(
+                        f"  WARNING: Grid generated {len(variants)} variants — "
+                        f"truncating to {self._max_grid_variants} to prevent "
+                        f"duration creep."
+                    )
+                    variants = variants[:self._max_grid_variants]
 
         return variants
     
@@ -1656,6 +1700,13 @@ Examples:
     )
     
     parser.add_argument(
+        "--max-runs",
+        type=int,
+        default=ResearchLoop._DEFAULT_MAX_RUNS,
+        help="Hard cap for --runs to prevent duration creep (default: 50)"
+    )
+    
+    parser.add_argument(
         "--output-dir",
         type=str,
         default="results",
@@ -1703,6 +1754,7 @@ Examples:
     loop = ResearchLoop(
         strategy_name=args.strategy,
         runs=runs,
+        max_runs=args.max_runs,
         output_dir=args.output_dir
     )
 

@@ -1,7 +1,10 @@
 from .base import BaseStrategy, TradeSignal
 from datetime import datetime
-from typing import List, Dict
+from typing import List, Dict, Optional
+import logging
 import pandas as pd
+
+logger = logging.getLogger("waldotrader.mean_reversion")
 
 
 class MeanReversionStrategy(BaseStrategy):
@@ -9,8 +12,16 @@ class MeanReversionStrategy(BaseStrategy):
     Stable segment strategy.
     Ping-pong / mean reversion with tight stop-loss.
     Uses real RSI, MACD, and Bollinger Bands from pandas-ta.
+
+    Multi-timeframe alignment (optional):
+        When multi_timeframe=True, RSI and BB signals must agree across all
+        listed timeframes before a buy signal is emitted.  The 4h timeframe is
+        synthesised by resampling daily bars (every 4 bars ≈ 4 trading hours,
+        approximated from daily close series).  If 4h data cannot be derived
+        (fewer than bb_length * 4h-bars available), the strategy degrades
+        gracefully to daily-only and logs a warning.
     """
-    
+
     def __init__(self, config: Dict):
         super().__init__("MeanReversion", config)
         self.rsi_period = config.get("rsi_period", 14)
@@ -26,6 +37,57 @@ class MeanReversionStrategy(BaseStrategy):
         self.volume_confirmation = config.get("volume_confirmation", False)
         self.min_volume_ratio = config.get("min_volume_ratio", 1.5)
         self.volume_window = config.get("volume_window", 20)
+        # Multi-timeframe config
+        self.multi_timeframe: bool = config.get("multi_timeframe", False)
+        self.timeframes: List[str] = config.get("timeframes", ["daily"])
+
+    # ------------------------------------------------------------------
+    # Resampling helpers
+    # ------------------------------------------------------------------
+
+    def _resample_to_4h(self, prices: List[float]) -> Optional[List[float]]:
+        """Approximate 4h bars from a daily close series.
+
+        Each "4h bar" is the close of every 4th daily bar (i.e. bars 3, 7, 11…
+        in 0-based indexing).  This is a simple approximation: real intraday 4h
+        bars would use intraday data, but for backtesting on daily CSVs this
+        provides a coarser signal that still filters out daily noise.
+
+        Returns None when there are fewer than bb_length resampled bars (the
+        minimum needed to compute Bollinger Bands), so the caller can degrade
+        gracefully.
+        """
+        if not prices:
+            return None
+        # Take every 4th close starting from index 3 (first full 4h candle)
+        resampled = prices[3::4]
+        if len(resampled) < self.bb_length:
+            return None
+        return resampled
+
+    def _resample(self, prices: List[float], timeframe: str) -> Optional[List[float]]:
+        """Return resampled price series for the requested timeframe.
+
+        Supported:
+            "daily" — return prices unchanged.
+            "4h"    — delegate to _resample_to_4h().
+
+        Unknown timeframes fall back to daily and log a warning (graceful
+        degradation — we never raise from signal generation).
+        """
+        if timeframe == "daily":
+            return list(prices)
+        if timeframe == "4h":
+            return self._resample_to_4h(prices)
+        logger.warning(
+            "MeanReversionStrategy: unknown timeframe '%s', falling back to daily",
+            timeframe,
+        )
+        return list(prices)
+
+    # ------------------------------------------------------------------
+    # Indicator helpers
+    # ------------------------------------------------------------------
 
     def _compute_rsi(self, prices: List[float], period: int = 14) -> float:
         """Compute RSI manually using pure Python/pandas."""
@@ -66,6 +128,50 @@ class MeanReversionStrategy(BaseStrategy):
         bb_upper = sma + (std * rolling_std)
         return float(bb_lower.iloc[-1]), float(bb_mid.iloc[-1]), float(bb_upper.iloc[-1])
 
+    def _oversold_signal(self, prices: List[float]) -> bool:
+        """Return True when RSI is oversold AND price is near the lower Bollinger Band.
+
+        This is the core mean-reversion buy condition factored out so it can be
+        evaluated identically for each timeframe in multi-timeframe mode.
+        """
+        rsi = self._compute_rsi(prices, self.rsi_period)
+        bb_lower, _bb_mid, _bb_upper = self._compute_bbands(prices, self.bb_length, self.bb_std)
+        if bb_lower is None:
+            return False
+        current_price = prices[-1]
+        near_lower_band = current_price <= bb_lower * 1.02
+        return rsi < self.rsi_oversold and near_lower_band
+
+    def _multi_timeframe_buy_condition(self, prices: List[float]) -> bool:
+        """Check buy condition across all configured timeframes.
+
+        All timeframes must independently agree (RSI oversold + near lower BB)
+        for the method to return True.  If a timeframe's data cannot be derived
+        (too few bars after resampling), that timeframe is skipped with a warning
+        and the remaining timeframes still participate in the vote.
+
+        Returns True only when at least one timeframe produced usable data AND
+        all usable timeframes agree on the oversold signal.
+        """
+        active_timeframes = self.timeframes if self.timeframes else ["daily"]
+        votes: List[bool] = []
+
+        for tf in active_timeframes:
+            tf_prices = self._resample(prices, tf)
+            if tf_prices is None or len(tf_prices) < self.bb_length:
+                logger.warning(
+                    "MeanReversionStrategy: insufficient data for timeframe '%s' "
+                    "(have %d bars, need %d) — skipping this timeframe",
+                    tf,
+                    len(tf_prices) if tf_prices is not None else 0,
+                    self.bb_length,
+                )
+                continue
+            votes.append(self._oversold_signal(tf_prices))
+
+        # Require at least one usable timeframe; all must agree
+        return bool(votes) and all(votes)
+
     def generate_signals(self, market_data: Dict) -> List[TradeSignal]:
         signals = []
         for symbol, data in market_data.items():
@@ -76,25 +182,37 @@ class MeanReversionStrategy(BaseStrategy):
             current_price = prices[-1]
             bar_time = data.get("bar_time", datetime.now())
             position = self.get_position(symbol)
-            
-            # Compute indicators manually
-            rsi = self._compute_rsi(prices, self.rsi_period)
+
+            # Compute daily-level MACD (used for trend confirmation on all paths)
             macd_line, macd_signal, macd_hist = self._compute_macd(
                 prices, self.macd_fast, self.macd_slow, self.macd_signal
             )
-            bb_lower, bb_mid, bb_upper = self._compute_bbands(
-                prices, self.bb_length, self.bb_std
-            )
-            
-            if rsi is None or macd_hist == 0.0 or bb_lower is None:
+
+            if macd_hist == 0.0:
                 continue
-            
-            # Trend confirmation: MACD histogram > 0 (bullish slope)
-            trend_bullish = macd_hist > 0
-            
-            # BB position: price near or below lower band suggests oversold
-            near_lower_band = current_price <= bb_lower * 1.02
-            
+
+            # ------------------------------------------------------------------
+            # Determine buy condition
+            # ------------------------------------------------------------------
+            if self.multi_timeframe:
+                # All configured timeframes must agree on RSI+BB oversold signal
+                oversold_ok = self._multi_timeframe_buy_condition(prices)
+            else:
+                # Single-timeframe path (original behaviour)
+                rsi = self._compute_rsi(prices, self.rsi_period)
+                bb_lower, _bb_mid, _bb_upper = self._compute_bbands(
+                    prices, self.bb_length, self.bb_std
+                )
+                if bb_lower is None:
+                    continue
+                near_lower_band = current_price <= bb_lower * 1.02
+                oversold_ok = rsi < self.rsi_oversold and near_lower_band
+
+            # Derive daily-level indicators for logging (always computed on daily bars)
+            bb_lower_log, _m, _u = self._compute_bbands(prices, self.bb_length, self.bb_std)
+            rsi_log = self._compute_rsi(prices, self.rsi_period)
+            bb_lower_str = f"{bb_lower_log:.2f}" if bb_lower_log is not None else "n/a"
+
             # Volume confirmation filter (optional, controlled by volume_confirmation flag)
             volume_ok = True
             if self.volume_confirmation:
@@ -109,13 +227,19 @@ class MeanReversionStrategy(BaseStrategy):
                     volume_ok = False
 
             # Buy when oversold + near lower BB (trend_bullish now optional to avoid zero signals)
-            if rsi < self.rsi_oversold and near_lower_band and volume_ok and position == 0:
+            if oversold_ok and volume_ok and position == 0:
+                tf_note = (
+                    f", MTF={'+'.join(self.timeframes)}" if self.multi_timeframe else ""
+                )
                 signals.append(TradeSignal(
                     symbol=symbol,
                     action="buy",
                     quantity=0.0,
                     price=current_price,
-                    reason=f"Oversold (RSI={rsi:.1f}, BB lower={bb_lower:.2f}, MACD hist={macd_hist:.4f})",
+                    reason=(
+                        f"Oversold (RSI={rsi_log:.1f}, BB lower={bb_lower_str}, "
+                        f"MACD hist={macd_hist:.4f}{tf_note})"
+                    ),
                     timestamp=bar_time,
                 ))
             elif position > 0:
@@ -138,5 +262,5 @@ class MeanReversionStrategy(BaseStrategy):
                         reason="Stop loss triggered",
                         timestamp=bar_time,
                     ))
-        
+
         return signals
