@@ -327,3 +327,78 @@ def test_total_return_includes_open_position_value():
         f"total_return={total_return:.2f}% for a break-even position. "
         f"Expected near 0%. This is the cash-only total_return bug."
     )
+
+
+def test_end_of_series_force_liquidation_total_return_matches_equity():
+    """Regression test for end-of-series force-liquidation (backtest.py ~481-513).
+
+    Single BUY that leaves an open position at series end. Asserts that
+    total_return and final_capital are consistent with equity_curve[-1]
+    (after the force-liquidation realizes P&L + rewrites the final equity point)
+    rather than cash-only accounting (the ~20% reserve that would otherwise
+    produce ~-80% total_return). Exercises the liquidation trade append and
+    equity rewrite path. No changes to backtest logic.
+    """
+    # Synthetic rising series: buy once early; hold open through end.
+    # create_synth_data supplies timestamps so trading-day filter applies.
+    data = create_synth_data(symbol="HOLD", n=25, price_start=100.0, drift=0.8)
+    # First price ~100, last ~100 + 24*0.8 = 119.2
+
+    class OneBuyHoldStrategy(BaseStrategy):
+        """Fires exactly one buy (qty=0 for auto-size) on the first bar, never sells."""
+        def __init__(self):
+            super().__init__("OneBuyHold", {})
+            self._fired = False
+
+        def generate_signals(self, market_data):
+            if not self._fired:
+                self._fired = True
+                p = 100.0
+                sym_data = market_data.get("HOLD", {})
+                if sym_data.get("prices"):
+                    p = sym_data["prices"][-1]
+                return [TradeSignal(
+                    symbol="HOLD",
+                    action="buy",
+                    quantity=0.0,  # sized by backtester (80% allocation)
+                    price=p,
+                    reason="single buy leaving open at end",
+                    timestamp=datetime(2024, 1, 2),
+                )]
+            return []
+
+    initial = 10_000.0
+    strat = OneBuyHoldStrategy()
+    bt = Backtester(strat, dry_run=True, initial_capital=initial)
+    result = bt.run(data)
+
+    metrics = result["metrics"]
+    equity_final = result["equity_curve"][-1]
+
+    # Key regression assertions: total_return derived from final equity (post liq rewrite),
+    # not the cash-only reserve value that appears in intermediate equity_curve entries.
+    expected_return = ((equity_final - initial) / initial) * 100
+    assert metrics["total_return"] == pytest.approx(expected_return), (
+        f"total_return {metrics['total_return']:.4f} inconsistent with equity_curve[-1]={equity_final:.2f}"
+    )
+    assert metrics["final_capital"] == pytest.approx(equity_final)
+
+    # Force-liquidation path must have run: produces the "sell" realizing the open pos.
+    trades = result.get("trades", [])
+    liq_trades = [
+        t for t in trades
+        if "end-of-series liquidation" in str(t.get("reason", ""))
+    ]
+    assert len(liq_trades) == 1, (
+        f"Expected 1 end-of-series liquidation trade, got {len(liq_trades)}"
+    )
+
+    # Sanity: with positive drift we should not see the cash-only wipe (>-10%).
+    # This would fail if rewrite or liquidation were regressed.
+    assert metrics["total_return"] > -10, (
+        f"total_return={metrics['total_return']:.2f}% reflects cash-only; "
+        "force-liquidation path regressed"
+    )
+
+    # After liquidation, realized cash must equal the (rewritten) final equity point.
+    assert abs(bt.current_capital - equity_final) < 1e-6
