@@ -78,7 +78,7 @@ class BacktestMetrics:
 class Backtester:
     """
     Core backtesting engine.
-    
+
     Takes a strategy instance and historical price data to simulate
     a portfolio and compute performance metrics.
     """
@@ -88,7 +88,8 @@ class Backtester:
         strategy: BaseStrategy,
         dry_run: bool = True,
         initial_capital: float = 10000.0,
-        config_path: str = "config/alpaca.json"
+        config_path: str = "config/alpaca.json",
+        position_size_adjustment: str = "equal",
     ):
         """
         Initialize the backtester.
@@ -99,11 +100,16 @@ class Backtester:
                     If False, fetch live data from Alpaca paper API.
             initial_capital: Starting portfolio value.
             config_path: Path to Alpaca config file (for dry_run=False).
+            position_size_adjustment: Sizing mode.  "equal" (default) splits
+                tradeable cash equally across all buy signals.  "atr_based"
+                weights each signal inversely by its ATR so higher-volatility
+                instruments receive smaller allocations.
         """
         self.strategy = strategy
         self.dry_run = dry_run
         self.initial_capital = initial_capital
         self.config_path = config_path
+        self.position_size_adjustment = position_size_adjustment
         self.alpaca_client: Optional[AlpacaPaperClient] = None
 
         # Internal state
@@ -336,14 +342,113 @@ class Backtester:
                         del self.positions[symbol]
                         del self.entry_times[symbol]
 
-    def _compute_position_size(
-        self, cash: float, n_signals: int, reserve_pct: float = 0.20
+    def _compute_atr(
+        self, prices: List[float], period: int = 14
     ) -> float:
+        """Compute the Average True Range (ATR) for a price series.
+
+        Uses a simplified True Range calculation from close-to-close differences
+        (no high/low data available in the backtester's price feed).  Returns
+        the mean of the last *period* absolute day-over-day price changes.
+        Falls back to the last closing price when fewer bars than *period* exist,
+        so callers always receive a positive, finite ATR value.
+
+        Args:
+            prices: List of closing prices (chronological order).
+            period: Lookback window for ATR averaging (default 14).
+
+        Returns:
+            ATR value > 0.
+        """
+        if len(prices) < 2:
+            return prices[-1] if prices else 1.0
+        series = np.array(prices)
+        true_ranges = np.abs(np.diff(series))
+        if len(true_ranges) == 0:
+            return float(series[-1]) if series.size else 1.0
+        window = true_ranges[-period:] if len(true_ranges) >= period else true_ranges
+        atr = float(np.mean(window))
+        # Guard against zero/negative ATR (e.g. flat synthetic data in tests)
+        return atr if atr > 0 else float(series[-1]) if series[-1] > 0 else 1.0
+
+    def _compute_position_size(
+        self,
+        cash: float,
+        n_signals: int,
+        reserve_pct: float = 0.20,
+        signal_symbols: Optional[List[str]] = None,
+        atr_by_symbol: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, float]:
         """Return per-signal capital allocation with a cash reserve floor.
 
-        Divides tradeable cash (cash * (1 - reserve_pct)) equally across
+        Equal mode (default): divides tradeable cash equally across all
         n_signals so simultaneous buy signals cannot exhaust the portfolio.
-        Returns 0 if n_signals is 0 or tradeable cash is insufficient.
+
+        ATR-based mode (position_size_adjustment="atr_based"): allocates
+        tradeable cash proportionally to 1/ATR so higher-volatility symbols
+        receive smaller positions.  Symbols missing from atr_by_symbol fall
+        back to the equal-weight allocation so missing data never silently
+        blocks a trade.
+
+        Args:
+            cash:           Current cash balance.
+            n_signals:      Number of simultaneous buy signals this bar.
+            reserve_pct:    Fraction of cash to keep as a floor (default 20 %).
+            signal_symbols: Ordered list of symbols matching the buy signals.
+                            Required for "atr_based" mode; ignored otherwise.
+            atr_by_symbol:  Mapping of symbol → ATR value.
+                            Required for "atr_based" mode; ignored otherwise.
+
+        Returns:
+            Dict mapping symbol → dollar allocation.  For equal mode every
+            symbol maps to the same value.  Returns an empty dict if n_signals
+            is 0 or cash is non-positive.
+        """
+        if n_signals <= 0 or cash <= 0:
+            return {}
+
+        tradeable = cash * (1.0 - reserve_pct)
+        symbols = signal_symbols or []
+
+        if (
+            self.position_size_adjustment == "atr_based"
+            and atr_by_symbol
+            and symbols
+        ):
+            # Compute inverse-ATR weights, normalised to sum to 1.
+            inv_atrs_raw: List[Optional[float]] = []
+            for sym in symbols:
+                atr = atr_by_symbol.get(sym)
+                inv_atrs_raw.append(1.0 / atr if atr and atr > 0 else None)
+
+            # Fill missing ATRs with the mean of available values so no symbol
+            # is silently excluded when ATR data is absent.
+            valid = [w for w in inv_atrs_raw if w is not None]
+            fallback = float(np.mean(valid)) if valid else 1.0
+            inv_atrs_filled: List[float] = [
+                w if w is not None else fallback for w in inv_atrs_raw
+            ]
+
+            total_weight = sum(inv_atrs_filled)
+            if total_weight > 0:
+                allocations = {
+                    sym: tradeable * (w / total_weight)
+                    for sym, w in zip(symbols, inv_atrs_filled)
+                }
+                alloc_summary = {s: f"${v:.2f}" for s, v in allocations.items()}
+                logger.debug(f"ATR-based sizing: {alloc_summary}")
+                return allocations
+
+        # Equal-weight fallback (also the default "equal" path)
+        per_signal = tradeable / n_signals
+        return {sym: per_signal for sym in symbols} if symbols else {}
+
+    def _compute_position_size_scalar(
+        self, cash: float, n_signals: int, reserve_pct: float = 0.20
+    ) -> float:
+        """Backward-compatible scalar wrapper used by run() equal-weight fast path.
+
+        Kept private; callers inside Backtester use _compute_position_size() directly.
         """
         if n_signals <= 0 or cash <= 0:
             return 0.0
@@ -446,18 +551,39 @@ class Backtester:
             # Get signals from strategy
             signals = self.strategy.generate_signals(market_data)
 
-            # Pre-size buy signals: divide tradeable capital equally across all
-            # buys on this bar so simultaneous signals don't exhaust the portfolio.
-            n_buys = sum(1 for s in signals if s.action == "buy")
+            # Pre-size buy signals: divide tradeable capital across all buys on
+            # this bar so simultaneous signals don't exhaust the portfolio.
+            # "equal" mode: equal split.  "atr_based" mode: 1/ATR weighting.
+            buy_signals = [s for s in signals if s.action == "buy"]
+            n_buys = len(buy_signals)
             if n_buys > 0:
-                per_signal_dollars = self._compute_position_size(
-                    self.current_capital, n_buys
-                )
+                if self.position_size_adjustment == "atr_based":
+                    # Compute ATR for each buy-signal symbol using price history
+                    # up to the current bar (no lookahead).
+                    atr_by_symbol: Dict[str, float] = {}
+                    for sig in buy_signals:
+                        sym_prices = historical_data.get(sig.symbol, {}).get("prices", [])
+                        prices_so_far = sym_prices[:i + 1] if sym_prices else []
+                        atr_by_symbol[sig.symbol] = self._compute_atr(prices_so_far)
+
+                    buy_syms = [s.symbol for s in buy_signals]
+                    alloc = self._compute_position_size(
+                        self.current_capital,
+                        n_buys,
+                        signal_symbols=buy_syms,
+                        atr_by_symbol=atr_by_symbol,
+                    )
+                else:
+                    per_signal_dollars = self._compute_position_size_scalar(
+                        self.current_capital, n_buys
+                    )
+                    alloc = {s.symbol: per_signal_dollars for s in buy_signals}
+
                 for signal in signals:
                     if signal.action == "buy" and signal.quantity <= 0:
+                        dollars = alloc.get(signal.symbol, 0.0)
                         signal.quantity = (
-                            per_signal_dollars / signal.price
-                            if signal.price > 0 else 0.0
+                            dollars / signal.price if signal.price > 0 else 0.0
                         )
 
             # Process signals

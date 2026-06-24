@@ -56,6 +56,8 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "volume_confirmation", "min_volume_ratio", "volume_window",
         # Multi-timeframe alignment (TR-F3)
         "multi_timeframe", "timeframes",
+        # Execution-layer sizing (TR-F4)
+        "position_size_adjustment",
     },
     "momentum": {
         "fast_ma", "slow_ma", "momentum_period", "min_momentum",
@@ -214,7 +216,15 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
             }
         
         strategy = _build_strategy_instance(variant_config)
-        backtester = Backtester(strategy=strategy, dry_run=True, initial_capital=SIMULATED_CAPITAL)
+        position_size_adjustment = variant_config.get("changes", {}).get(
+            "position_size_adjustment", "equal"
+        )
+        backtester = Backtester(
+            strategy=strategy,
+            dry_run=True,
+            initial_capital=SIMULATED_CAPITAL,
+            position_size_adjustment=position_size_adjustment,
+        )
         result = backtester.run(hist_data)
         
         metrics = result.get("metrics", {})
