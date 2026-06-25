@@ -425,10 +425,11 @@ def test_meta_strategy_classifies_symbol_with_window_truncation():
     long_prices = create_trending_walk(n=150, start=100.0, drift=0.5)
 
     # Classify — should use only last 30 bars
-    regime = meta._classify_symbol("TEST", long_prices, index_vote=None)
+    regime, confidence = meta._classify_symbol("TEST", long_prices, index_vote=None)
 
     # Most recent 30 bars should still be trending
     assert regime == "trending"
+    assert 0.5 <= confidence <= 1.0
 
 
 # ════════════════════════════════════════════════════════════════════════════

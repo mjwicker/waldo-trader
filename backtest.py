@@ -477,6 +477,13 @@ class Backtester:
         back to the equal-weight allocation so missing data never silently
         blocks a trade.
 
+        Regime-confidence sizing (MetaStrategy only): when a signal arrives
+        with 0 < quantity ≤ 1.0 the caller (run()) treats the quantity as a
+        proportional multiplier on this method's equal-weight dollar output.
+        That multiplication happens in run(), not here — this method always
+        returns the full equal-weight or ATR-weighted dollar allocation per
+        symbol.
+
         Args:
             cash:           Current cash balance.
             n_signals:      Number of simultaneous buy signals this bar.
@@ -693,11 +700,23 @@ class Backtester:
                         alloc[sym] = min(alloc[sym], cap)
 
                 for signal in signals:
-                    if signal.action == "buy" and signal.quantity <= 0:
-                        dollars = alloc.get(signal.symbol, 0.0)
-                        signal.quantity = (
-                            dollars / signal.price if signal.price > 0 else 0.0
-                        )
+                    if signal.action == "buy":
+                        if signal.quantity <= 0:
+                            # No sizing hint — use full equal-weight allocation.
+                            dollars = alloc.get(signal.symbol, 0.0)
+                            signal.quantity = (
+                                dollars / signal.price if signal.price > 0 else 0.0
+                            )
+                        elif 0.0 < signal.quantity <= 1.0:
+                            # Fractional weight in (0, 1] from MetaStrategy's
+                            # regime confidence.  Scale the equal-weight dollar
+                            # allocation by this factor so high-confidence
+                            # regimes get a full allocation and low-confidence
+                            # ones get a proportionally smaller position.
+                            dollars = alloc.get(signal.symbol, 0.0) * signal.quantity
+                            signal.quantity = (
+                                dollars / signal.price if signal.price > 0 else 0.0
+                            )
 
             # Process signals
             for signal in signals:

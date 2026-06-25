@@ -448,6 +448,86 @@ def classify_regime(
     return "trending" if trending_votes >= ranging_votes else "ranging"
 
 
+def classify_regime_with_confidence(
+    prices: List[float],
+    highs: List[float] | None = None,
+    lows: List[float] | None = None,
+    index_vote: Optional[str] = None,
+) -> Tuple[str, float]:
+    """
+    Classify regime and return a confidence score in [0.5, 1.0].
+
+    Confidence is the fraction of votes won by the majority label
+    (winner_votes / total_votes).  A unanimous 4-of-4 ballot returns 1.0;
+    a 2-of-4 tie defaults to the "trending" label with confidence 0.5.
+    When fewer than MIN_BARS are available the function returns
+    ("trending", 0.5) — default with minimum confidence.
+
+    Parameters
+    ----------
+    prices, highs, lows, index_vote — same as classify_regime().
+
+    Returns
+    -------
+    (label, confidence) where label is "trending" or "ranging" and
+    confidence is in [0.5, 1.0].
+    """
+    if len(prices) < MIN_BARS:
+        return "trending", 0.5  # default — minimum confidence
+
+    trending_votes = 0
+    ranging_votes = 0
+    total_votes = 0
+
+    # --- Vote 1: Hurst exponent ---
+    h = _hurst_exponent(prices)
+    if h is not None:
+        total_votes += 1
+        if h > HURST_TREND_THRESHOLD:
+            trending_votes += 1
+        elif h < HURST_RANGE_THRESHOLD:
+            ranging_votes += 1
+        else:
+            if h >= 0.5:
+                trending_votes += 1
+            else:
+                ranging_votes += 1
+
+    # --- Vote 2: ADX ---
+    if highs is not None and lows is not None:
+        adx_val = _adx(highs, lows, prices)
+        if adx_val is not None:
+            total_votes += 1
+            if adx_val > ADX_TREND_THRESHOLD:
+                trending_votes += 1
+            else:
+                ranging_votes += 1
+
+    # --- Vote 3: Return autocorrelation ---
+    ac = _return_autocorr(prices)
+    if ac is not None:
+        total_votes += 1
+        if ac > 0:
+            trending_votes += 1
+        else:
+            ranging_votes += 1
+
+    # --- Vote 4: Macro index breadth (SPY/QQQ) ---
+    if index_vote is not None:
+        total_votes += 1
+        if index_vote == "trending":
+            trending_votes += 1
+        else:
+            ranging_votes += 1
+
+    if total_votes == 0:
+        return "trending", 0.5  # fallback — minimum confidence
+
+    if trending_votes >= ranging_votes:
+        return "trending", trending_votes / total_votes
+    return "ranging", ranging_votes / total_votes
+
+
 def classify_candidates(
     market_data: Dict[str, pd.DataFrame],
     state_store: Optional[RegimeStateStore] = None,

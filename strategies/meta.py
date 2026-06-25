@@ -49,7 +49,7 @@ from typing import Dict, List, Optional
 import pandas as pd
 
 from regime_classifier import (
-    classify_regime,
+    classify_regime_with_confidence,
     _index_regime_vote,
 )
 from strategies.base import BaseStrategy, TradeSignal
@@ -80,6 +80,9 @@ class MetaStrategy(BaseStrategy):
 
         # Last-bar regime snapshot — updated on every generate_signals() call.
         self._current_regimes: Dict[str, str] = {}
+        # Regime confidence scores in [0.5, 1.0] — proportion of votes won by
+        # the majority label.  Updated alongside _current_regimes each bar.
+        self._current_confidences: Dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Public read-only property
@@ -90,6 +93,16 @@ class MetaStrategy(BaseStrategy):
         """Regime label assigned to each symbol on the last bar."""
         return dict(self._current_regimes)
 
+    @property
+    def current_confidences(self) -> Dict[str, float]:
+        """Regime confidence (0.5–1.0) for each symbol on the last bar.
+
+        Confidence is the fraction of regime votes won by the majority label.
+        A score of 1.0 means unanimous agreement; 0.5 means a tied ballot
+        (the "trending" tiebreaker applies but with minimum confidence).
+        """
+        return dict(self._current_confidences)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -99,7 +112,7 @@ class MetaStrategy(BaseStrategy):
         symbol: str,
         prices: List[float],
         index_vote: Optional[str],
-    ) -> str:
+    ) -> tuple[str, float]:
         """
         Classify a single symbol using a rolling window of its close prices.
 
@@ -112,10 +125,11 @@ class MetaStrategy(BaseStrategy):
 
         Returns
         -------
-        "trending" or "ranging"
+        (label, confidence) where label is "trending" or "ranging" and
+        confidence is in [0.5, 1.0].
         """
         window = prices[-self.regime_window:] if len(prices) > self.regime_window else prices
-        return classify_regime(window, index_vote=index_vote)
+        return classify_regime_with_confidence(window, index_vote=index_vote)
 
     def _macro_vote(self) -> Optional[str]:
         """
@@ -138,7 +152,7 @@ class MetaStrategy(BaseStrategy):
         Partition market_data into momentum_data and mean_rev_data by classifying
         each symbol's current regime.
 
-        Side-effect: updates self._current_regimes.
+        Side-effects: updates self._current_regimes and self._current_confidences.
 
         Returns
         -------
@@ -147,16 +161,19 @@ class MetaStrategy(BaseStrategy):
         momentum_data: Dict = {}
         mean_rev_data: Dict = {}
         self._current_regimes = {}
+        self._current_confidences = {}
 
         for symbol, data in market_data.items():
             prices: List[float] = data.get("prices", [])
             if not prices:
                 # No price history — default to momentum (exploratory path)
-                regime = "trending"
+                regime: str = "trending"
+                confidence: float = 0.5
             else:
-                regime = self._classify_symbol(symbol, prices, index_vote)
+                regime, confidence = self._classify_symbol(symbol, prices, index_vote)
 
             self._current_regimes[symbol] = regime
+            self._current_confidences[symbol] = confidence
 
             if regime == "trending":
                 momentum_data[symbol] = data
@@ -193,6 +210,24 @@ class MetaStrategy(BaseStrategy):
 
         if mean_rev_data:
             signals.extend(self._mean_rev.generate_signals(mean_rev_data))
+
+        # Apply regime confidence as a proportional sizing weight.
+        #
+        # Leaf strategies emit signals with quantity=0 (meaning "size me
+        # automatically").  MetaStrategy overrides quantity with the regime
+        # confidence score (0.5–1.0) so the backtester can scale the
+        # per-signal dollar allocation proportionally instead of always
+        # assigning the full equal-weight share.
+        #
+        # A confidence of 1.0 → full equal-weight allocation.
+        # A confidence of 0.5 → half the equal-weight allocation (tied ballot).
+        # Signals from strategies that already carry a non-zero quantity
+        # (e.g. explicit exit quantities from leaf strategies) are left
+        # unchanged to preserve their semantics.
+        for sig in signals:
+            if sig.action in ("buy", "sell") and sig.quantity <= 0:
+                confidence = self._current_confidences.get(sig.symbol, 0.5)
+                sig.quantity = confidence  # fractional weight, 0 < q ≤ 1
 
         # Mirror position state so BaseStrategy.get_position() stays current.
         for sig in signals:
