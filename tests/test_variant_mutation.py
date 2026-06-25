@@ -202,8 +202,8 @@ def test_load_variants_skips_unrecognised_changes(tmp_path, capsys):
     bad_variant = {
         "name": "bad",
         "strategy": "mean_reversion",
-        "changes": {"dynamic_allocation": "volatility_based", "growth_base": 0.5},
-        "description": "allocation variant — keys not consumed by mean_reversion",
+        "changes": {"portfolio_rebalance_freq": "weekly", "sector_weights": 0.5},
+        "description": "portfolio variant — keys not consumed by mean_reversion",
     }
     good_variant = {
         "name": "good",

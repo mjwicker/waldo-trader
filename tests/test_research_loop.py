@@ -38,18 +38,28 @@ def _make_good_df(n=40, start_price=100.0):
 
 
 def test_load_variants_discovers_real_json_variants(temp_results):
-    """_load_variants falls back to auto-generated parameter grid when no
-    static variants have the required 'strategy' field (all current json
-    files in variants/ are skipped with "no 'strategy' field" log).
+    """_load_variants loads mean_reversion-tagged JSON variants that have
+    recognized parameter keys, AND falls back to grid generation only when
+    no JSON variants pass filtering.
 
-    Generated variants provide the repertoire used by ResearchLoop.
+    Some JSON variants (parameter_v1_rsi_25, strategy_v1_volume_confirm)
+    now have both 'strategy: mean_reversion' and recognized keys, so they
+    are loaded directly.  The grid fallback is NOT triggered in this case
+    because at least one JSON variant passes the filter.
     """
     loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
     variants = loop._load_variants()
-    assert len(variants) >= 1, "Auto grid generation must yield variants for mean_reversion"
-    # Generated variants do not have _source_file pointing to .json; they have strategy
-    assert not any(v.get("_source_file", "").endswith(".json") for v in variants)
+    assert len(variants) >= 1, "Expected at least one variant for mean_reversion"
     assert any(v.get("strategy") == "mean_reversion" for v in variants)
+
+    # JSON-tagged variants have _source_file; grid-generated ones do not.
+    json_variants = [v for v in variants if v.get("_source_file", "").endswith(".json")]
+    grid_variants = [v for v in variants if not v.get("_source_file", "").endswith(".json")]
+    # At least one real JSON variant should pass through (parameter_v1_rsi_25, etc.)
+    assert len(json_variants) >= 1, (
+        f"Expected at least one JSON variant to pass filtering, "
+        f"but only found {len(grid_variants)} grid variants"
+    )
 
 
 def test_load_market_data_tiny_dataset(monkeypatch, temp_results, tiny_tickers):

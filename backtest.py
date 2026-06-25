@@ -90,26 +90,40 @@ class Backtester:
         initial_capital: float = 10000.0,
         config_path: str = "config/alpaca.json",
         position_size_adjustment: str = "equal",
+        dynamic_allocation: str = "equal",
+        growth_base: float = 1.0,
     ):
         """
         Initialize the backtester.
-        
+
         Args:
             strategy: Strategy instance (e.g., MeanReversionStrategy)
             dry_run: If True, use static historical_data dict.
                     If False, fetch live data from Alpaca paper API.
             initial_capital: Starting portfolio value.
             config_path: Path to Alpaca config file (for dry_run=False).
-            position_size_adjustment: Sizing mode.  "equal" (default) splits
-                tradeable cash equally across all buy signals.  "atr_based"
+            position_size_adjustment: Per-signal sizing mode.  "equal" (default)
+                splits tradeable cash equally across all buy signals.  "atr_based"
                 weights each signal inversely by its ATR so higher-volatility
                 instruments receive smaller allocations.
+            dynamic_allocation: Portfolio-level capital distribution mode.
+                "equal" (default): each symbol receives an equal share of total
+                capital.  "volatility_based": each symbol's share is
+                growth_base plus an inverse-volatility weight, normalised so
+                all shares sum to 1.  This sets the capital budget available
+                per symbol *before* per-signal position sizing runs.
+            growth_base: Base allocation weight added to each symbol's
+                inverse-volatility weight when dynamic_allocation="volatility_based"
+                (default 1.0).  Higher values shrink the relative impact of
+                volatility differences across symbols.
         """
         self.strategy = strategy
         self.dry_run = dry_run
         self.initial_capital = initial_capital
         self.config_path = config_path
         self.position_size_adjustment = position_size_adjustment
+        self.dynamic_allocation = dynamic_allocation
+        self.growth_base = growth_base
         self.alpaca_client: Optional[AlpacaPaperClient] = None
 
         # Internal state
@@ -371,6 +385,79 @@ class Backtester:
         # Guard against zero/negative ATR (e.g. flat synthetic data in tests)
         return atr if atr > 0 else float(series[-1]) if series[-1] > 0 else 1.0
 
+    def _compute_portfolio_budgets(
+        self,
+        historical_data: Dict[str, Dict],
+        lookback: int = 60,
+    ) -> Dict[str, float]:
+        """Compute per-symbol capital budget fractions for the full backtest.
+
+        Called once at the start of ``run()`` when ``dynamic_allocation`` is
+        not "equal".  Returns a dict mapping each symbol to its fractional share
+        of total capital (values sum to 1.0).
+
+        "volatility_based" mode:
+            weight_i = growth_base + 1/vol_i
+            fraction_i = weight_i / sum(weight_j)
+
+        where vol_i is the annualised return standard deviation of the first
+        *lookback* bars of the symbol's price history.  Symbols with zero or
+        missing price data receive the equal-weight fraction as a fallback so
+        they are never silently excluded.
+
+        "equal" mode (and any unknown mode): every symbol receives 1/N.
+
+        Args:
+            historical_data: Full price data dict passed to ``run()``.
+            lookback: Number of bars used to estimate volatility (default 60).
+
+        Returns:
+            Dict[symbol, fraction] where fractions sum to 1.0.
+        """
+        symbols = list(historical_data.keys())
+        n = len(symbols)
+        if n == 0:
+            return {}
+
+        equal_frac = 1.0 / n
+
+        if self.dynamic_allocation != "volatility_based":
+            return {sym: equal_frac for sym in symbols}
+
+        vol_by_sym: Dict[str, float] = {}
+        for sym in symbols:
+            prices = historical_data[sym].get("prices", [])
+            sample = prices[:lookback] if len(prices) >= 2 else prices
+            if len(sample) < 2:
+                vol_by_sym[sym] = 0.0
+                continue
+            arr = np.array(sample, dtype=float)
+            rets = np.diff(arr) / arr[:-1]
+            rets = rets[np.isfinite(rets)]
+            vol_by_sym[sym] = float(np.std(rets)) * np.sqrt(252) if len(rets) > 0 else 0.0
+
+        # Build inverse-vol weights; zero/missing vol → equal fallback weight
+        valid_inv_vols = [1.0 / v for v in vol_by_sym.values() if v > 0]
+        fallback_inv_vol = float(np.mean(valid_inv_vols)) if valid_inv_vols else 1.0
+
+        weights: Dict[str, float] = {}
+        for sym in symbols:
+            vol = vol_by_sym.get(sym, 0.0)
+            inv_vol = (1.0 / vol) if vol > 0 else fallback_inv_vol
+            weights[sym] = self.growth_base + inv_vol
+
+        total_weight = sum(weights.values())
+        if total_weight <= 0:
+            return {sym: equal_frac for sym in symbols}
+
+        fractions = {sym: w / total_weight for sym, w in weights.items()}
+        logger.debug(
+            "Dynamic portfolio budgets (volatility_based, growth_base=%.2f): %s",
+            self.growth_base,
+            {s: f"{f:.3f}" for s, f in fractions.items()},
+        )
+        return fractions
+
     def _compute_position_size(
         self,
         cash: float,
@@ -513,6 +600,16 @@ class Backtester:
                 )
             ]
 
+        # Portfolio-level capital budgets (TR-F5).  Computed once from price
+        # history before the bar loop so there is no lookahead bias.  Each
+        # symbol gets a fractional share of total capital; the share gates how
+        # much of current_capital can be directed at that symbol when sizing buy
+        # signals.  "equal" mode (default) assigns 1/N to every symbol; any
+        # other mode (currently "volatility_based") uses _compute_portfolio_budgets.
+        portfolio_budgets: Dict[str, float] = self._compute_portfolio_budgets(
+            historical_data
+        )
+
         # Pre-filter to trading days only (one pass). Avoids calling is_trading_day
         # on every bar inside the hot loop and skips all work for weekends/holidays.
         # This was a major source of overhead after trading_calendar was wired in.
@@ -554,6 +651,12 @@ class Backtester:
             # Pre-size buy signals: divide tradeable capital across all buys on
             # this bar so simultaneous signals don't exhaust the portfolio.
             # "equal" mode: equal split.  "atr_based" mode: 1/ATR weighting.
+            #
+            # Portfolio budget cap (TR-F5): when dynamic_allocation is active,
+            # each symbol's effective capital is capped to its portfolio_budgets
+            # fraction of current_capital.  This operates *above* the per-signal
+            # sizer — it controls how much total capital is available per symbol
+            # before position sizing runs.
             buy_signals = [s for s in signals if s.action == "buy"]
             n_buys = len(buy_signals)
             if n_buys > 0:
@@ -578,6 +681,16 @@ class Backtester:
                         self.current_capital, n_buys
                     )
                     alloc = {s.symbol: per_signal_dollars for s in buy_signals}
+
+                # Apply per-symbol portfolio budget cap when dynamic allocation
+                # is active.  The cap is the symbol's fractional budget × the
+                # current cash balance — ensures a high-volatility symbol cannot
+                # consume more than its allotted share even when many signals fire.
+                if self.dynamic_allocation != "equal" and portfolio_budgets:
+                    for sym in list(alloc.keys()):
+                        budget_frac = portfolio_budgets.get(sym, 1.0 / max(n_buys, 1))
+                        cap = self.current_capital * budget_frac
+                        alloc[sym] = min(alloc[sym], cap)
 
                 for signal in signals:
                     if signal.action == "buy" and signal.quantity <= 0:

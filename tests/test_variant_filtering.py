@@ -342,7 +342,7 @@ def test_empty_variant_load_does_not_trigger_grid_fallback(
     # variants whose keys don't exist in _RECOGNIZED_KEYS['mean_reversion']).
     unrecognized_variants = [
         {"name": "alloc1", "strategy": "mean_reversion",
-         "changes": {"dynamic_allocation": "volatility_based", "growth_base": 0.5}},
+         "changes": {"portfolio_rebalance_freq": "weekly", "sector_weights": 0.5}},
         {"name": "metric1", "strategy": "mean_reversion",
          "changes": {"weights": {"sharpe": 0.6, "drawdown_penalty": 0.4}}},
         {"name": "research1", "strategy": "mean_reversion",

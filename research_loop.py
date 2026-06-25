@@ -58,6 +58,8 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "multi_timeframe", "timeframes",
         # Execution-layer sizing (TR-F4)
         "position_size_adjustment",
+        # Portfolio-level dynamic allocation (TR-F5)
+        "dynamic_allocation", "growth_base",
     },
     "momentum": {
         "fast_ma", "slow_ma", "momentum_period", "min_momentum",
@@ -216,14 +218,17 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
             }
         
         strategy = _build_strategy_instance(variant_config)
-        position_size_adjustment = variant_config.get("changes", {}).get(
-            "position_size_adjustment", "equal"
-        )
+        changes = variant_config.get("changes", {})
+        position_size_adjustment = changes.get("position_size_adjustment", "equal")
+        dynamic_allocation = changes.get("dynamic_allocation", "equal")
+        growth_base = float(changes.get("growth_base", 1.0))
         backtester = Backtester(
             strategy=strategy,
             dry_run=True,
             initial_capital=SIMULATED_CAPITAL,
             position_size_adjustment=position_size_adjustment,
+            dynamic_allocation=dynamic_allocation,
+            growth_base=growth_base,
         )
         result = backtester.run(hist_data)
         
