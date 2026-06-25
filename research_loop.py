@@ -31,10 +31,13 @@ import numpy as np
 WIKI_LOG_PATH = Path.home() / "Documents" / "Waldo" / "Wiki" / "log.md"
 
 # Local imports
+from logging_utils import WaldoTraderLogger  # noqa: E402
 from prepare import (
     SIMULATED_CAPITAL, download_data, GROWTH_TICKERS, STABLE_TICKERS
 )
 from regime_classifier import classify_candidates, strategy_family_for_regime
+
+_logger = WaldoTraderLogger("research_loop")
 
 # Constants
 VARIANTS_DIR = Path("strategies/variants")
@@ -60,6 +63,8 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "position_size_adjustment",
         # Portfolio-level dynamic allocation (TR-F5)
         "dynamic_allocation", "growth_base",
+        # Research meta-params (TR-F6): control loop behaviour, not strategy params
+        "focus_strategy", "min_improvement",
     },
     "momentum": {
         "fast_ma", "slow_ma", "momentum_period", "min_momentum",
@@ -566,6 +571,148 @@ class ResearchLoop:
 
         return trade_counts
     
+    # ── TR-F6: Research meta-params ──────────────────────────────────────────
+
+    def _extract_meta_params(self, variants: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Read focus_strategy and min_improvement from variant changes dicts.
+
+        Scans all variants in order and returns the first non-default value found
+        for each meta-param.  Falls back to defaults ("all", 0.0) if no variant
+        specifies them.
+
+        Args:
+            variants: Loaded variant configs (as returned by _load_variants).
+
+        Returns:
+            Dict with keys "focus_strategy" (str) and "min_improvement" (float).
+        """
+        focus_strategy: str = "all"
+        min_improvement: float = 0.0
+
+        for v in variants:
+            changes = v.get("changes", {})
+            if "focus_strategy" in changes and focus_strategy == "all":
+                focus_strategy = str(changes["focus_strategy"])
+            if "min_improvement" in changes and min_improvement == 0.0:
+                try:
+                    min_improvement = float(changes["min_improvement"])
+                except (TypeError, ValueError):
+                    _logger.error(
+                        f"focus_strategy: invalid min_improvement value {changes['min_improvement']!r}"
+                        f" in variant {v.get('name', '?')!r} — using 0.0",
+                        exc_info=True,
+                    )
+
+        return {"focus_strategy": focus_strategy, "min_improvement": min_improvement}
+
+    def _historical_scores_by_hash(self) -> Dict[str, List[float]]:
+        """Read composite scores from per-session JSONL index files grouped by params_hash.
+
+        Scans all index_*.jsonl files in output_dir (last 20 by mtime to bound I/O).
+        Each line contributes a composite score computed from its sharpe/drawdown/
+        profit_factor fields (the index does not store composite_score directly).
+
+        Returns:
+            Mapping of params_hash → list[float] of composite scores across runs.
+        """
+        index_files = sorted(
+            self.output_dir.glob("index_*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:20]
+
+        scores_by_hash: Dict[str, List[float]] = {}
+
+        for index_file in index_files:
+            try:
+                with open(index_file) as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:  # noqa: silently skip malformed JSONL lines
+                            continue
+
+                        ph = row.get("params_hash")
+                        if not ph:
+                            continue
+
+                        # Recompute composite score from stored metrics
+                        sharpe = float(row.get("sharpe") or 0.0)
+                        drawdown = float(row.get("max_drawdown") or 0.0)
+                        pf_raw = row.get("profit_factor", 0.0)
+                        try:
+                            pf = float(pf_raw) if pf_raw not in (None, "Infinity", float("inf")) else 10.0
+                        except (TypeError, ValueError):  # noqa: non-numeric profit_factor (e.g. "Infinity" string) → 0.0
+                            pf = 0.0
+
+                        score = _composite_score(
+                            sharpe=sharpe,
+                            max_drawdown_pct=drawdown,
+                            profit_factor=pf,
+                        )
+                        scores_by_hash.setdefault(ph, []).append(score)
+            except Exception:
+                _logger.error(
+                    f"Failed to read index file {index_file} for variance scoring",
+                    exc_info=True,
+                )
+
+        return scores_by_hash
+
+    def _apply_focus_strategy(
+        self, variants: List[Dict[str, Any]], focus_strategy: str
+    ) -> List[Dict[str, Any]]:
+        """Reorder variants according to focus_strategy.
+
+        "all" (default) — round-robin; returns variants unchanged.
+
+        "high_variance" — sort descending by variance of historical composite
+            scores (most volatile candidates first).  Variants with no history
+            are ranked by their params_hash deterministically so ordering is
+            stable across runs without history.  This surfaces candidates that
+            are inconsistent performers — high variance signals either a
+            fragile parameter region (interesting for pruning) or an
+            under-sampled one (interesting for further testing).
+
+        Unknown values fall back to "all" with a warning log.
+
+        Args:
+            variants:       Loaded variant configs.
+            focus_strategy: Value from _extract_meta_params.
+
+        Returns:
+            Reordered (or unchanged) list — original list is not mutated.
+        """
+        if focus_strategy == "all":
+            return list(variants)
+
+        if focus_strategy != "high_variance":
+            _logger.warn(
+                f"Unknown focus_strategy {focus_strategy!r} — falling back to 'all'"
+            )
+            return list(variants)
+
+        # Build hash → params_hash map for each variant so we can look up history.
+        scores_map = self._historical_scores_by_hash()
+
+        def _variance(v: Dict[str, Any]) -> float:
+            ph = _hash_params(v.get("changes", {}))
+            scores = scores_map.get(ph, [])
+            if len(scores) < 2:
+                # No history: rank after known variants, stable via hash string
+                return -1.0
+            mean = sum(scores) / len(scores)
+            return sum((s - mean) ** 2 for s in scores) / len(scores)
+
+        sorted_variants = sorted(variants, key=_variance, reverse=True)
+        _logger.info(
+            f"focus_strategy=high_variance: reordered {len(sorted_variants)} variants by historical score variance"
+        )
+        return sorted_variants
+
     def _load_variants(self) -> List[Dict]:
         """Load all strategy variants for the specified strategy.
 
@@ -946,11 +1093,17 @@ class ResearchLoop:
         )
         result["composite_score"] = score
 
-        # Keep if beats champion threshold
+        # Keep if beats champion threshold.
+        # When champion_threshold == 0.0 (default), accept any improvement.
+        # When champion_threshold > 0.0 (e.g. min_improvement=0.05), require the score
+        # to exceed champion_score * (1 + champion_threshold) — results that beat the
+        # champion by less than the threshold are discarded rather than kept as
+        # "competitive".  This prevents marginal improvements from displacing the
+        # champion when a minimum improvement bar has been explicitly configured.
         if score > self.champion_score * (1 + self.champion_threshold):
             return "keep"
-        elif score > self.champion_score:
-            return "keep"  # Still keep if it's competitive
+        elif self.champion_threshold == 0.0 and score > self.champion_score:
+            return "keep"  # Still keep if it's competitive (default threshold only)
         else:
             return "discard"
     
@@ -1012,6 +1165,29 @@ class ResearchLoop:
         # Load variants
         variants = self._load_variants()
         print(f"Loaded {len(variants)} variants")
+
+        # TR-F6: Extract meta-params (focus_strategy, min_improvement) from variant configs.
+        # These govern loop behaviour, not strategy parameters.
+        meta = self._extract_meta_params(variants)
+        focus_strategy = meta["focus_strategy"]
+        min_improvement = meta["min_improvement"]
+
+        if focus_strategy != "all" or min_improvement != 0.0:
+            print(
+                f"Meta-params: focus_strategy={focus_strategy!r}, "
+                f"min_improvement={min_improvement}"
+            )
+
+        # Apply focus_strategy: reorder candidate pool before the sweep begins.
+        variants = self._apply_focus_strategy(variants, focus_strategy)
+
+        # Apply min_improvement: override champion_threshold for this run.
+        # champion_threshold is the fractional improvement required to keep a result
+        # (score > champion_score * (1 + champion_threshold)).  min_improvement maps
+        # directly to this threshold.
+        saved_threshold = self.champion_threshold
+        if min_improvement != 0.0:
+            self.champion_threshold = min_improvement
 
         # Load market data
         self._load_market_data()
@@ -1077,6 +1253,9 @@ class ResearchLoop:
                 if result["status"] == "keep":
                     print(f"    Saved: {json_path.name}")
 
+        # Restore champion_threshold that may have been overridden by min_improvement (TR-F6)
+        self.champion_threshold = saved_threshold
+
         # Save TSV summary
         tsv_path = self._save_tsv_result(all_results)
         print(f"\n{'='*60}")
@@ -1117,7 +1296,10 @@ class ResearchLoop:
             "discard_count": discard_count,
             "crash_count": crash_count,
             "champion_score": self.champion_score,
-            "tsv_path": str(tsv_path)
+            "tsv_path": str(tsv_path),
+            # TR-F6: meta-params applied this run (for audit trail)
+            "focus_strategy": focus_strategy,
+            "min_improvement": min_improvement,
         }
 
         # Print structured summary for cron log hygiene
@@ -1286,6 +1468,26 @@ class ResearchLoop:
         print(f"Momentum variants: {len(momentum_variants)}")
         print(f"Mean-reversion variants: {len(mean_rev_variants)}\n")
 
+        # TR-F6: Extract meta-params from both families combined; apply to sweep.
+        all_loaded_variants = momentum_variants + mean_rev_variants
+        meta = self._extract_meta_params(all_loaded_variants)
+        focus_strategy = meta["focus_strategy"]
+        min_improvement = meta["min_improvement"]
+
+        if focus_strategy != "all" or min_improvement != 0.0:
+            print(
+                f"Meta-params: focus_strategy={focus_strategy!r}, "
+                f"min_improvement={min_improvement}"
+            )
+
+        momentum_variants = self._apply_focus_strategy(momentum_variants, focus_strategy)
+        mean_rev_variants = self._apply_focus_strategy(mean_rev_variants, focus_strategy)
+
+        # Override champion_threshold with min_improvement for this run.
+        saved_threshold = self.champion_threshold
+        if min_improvement != 0.0:
+            self.champion_threshold = min_improvement
+
         # ── 4. Split market data by family ───────────────────────────────
         # Build a per-family portfolio dict so each Backtester.run() call
         # receives all instruments routed to that family in one shot.
@@ -1376,6 +1578,9 @@ class ResearchLoop:
                     )
                     self._save_json_result(result)
 
+        # Restore champion_threshold that may have been overridden by min_improvement (TR-F6)
+        self.champion_threshold = saved_threshold
+
         # ── 6. Save TSV + champion update ────────────────────────────────
         tsv_path = self._save_tsv_result(all_results)
 
@@ -1422,6 +1627,9 @@ class ResearchLoop:
             "champion_score": self.champion_score,
             "tsv_path": str(tsv_path),
             "strategy": "per_candidate_sweep",  # For logging
+            # TR-F6: meta-params applied this run (for audit trail)
+            "focus_strategy": focus_strategy,
+            "min_improvement": min_improvement,
         }
 
         # Print structured summary for cron log hygiene

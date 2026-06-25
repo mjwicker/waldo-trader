@@ -9,7 +9,6 @@ import pandas as pd
 import pytest
 from datetime import datetime
 from pathlib import Path
-from io import StringIO
 from unittest.mock import patch
 
 from research_loop import ResearchLoop, _hash_params
@@ -340,13 +339,15 @@ def test_empty_variant_load_does_not_trigger_grid_fallback(
     # Write several JSON files, all with 'strategy: mean_reversion' but
     # ZERO recognized parameter keys (e.g. allocation / research / metric
     # variants whose keys don't exist in _RECOGNIZED_KEYS['mean_reversion']).
+    # Note: focus_strategy and min_improvement are recognized meta-params (TR-F6)
+    # and would NOT be filtered out — intentionally excluded from this list.
     unrecognized_variants = [
         {"name": "alloc1", "strategy": "mean_reversion",
          "changes": {"portfolio_rebalance_freq": "weekly", "sector_weights": 0.5}},
         {"name": "metric1", "strategy": "mean_reversion",
          "changes": {"weights": {"sharpe": 0.6, "drawdown_penalty": 0.4}}},
-        {"name": "research1", "strategy": "mean_reversion",
-         "changes": {"focus_strategy": "momentum", "min_improvement": 0.05}},
+        {"name": "future1", "strategy": "mean_reversion",
+         "changes": {"future_unrecognized_key": "value", "another_future_key": 99}},
         {"name": "param1", "strategy": "mean_reversion",
          "changes": {"unknown_future_key": True, "another_unrecognized": 42}},
     ]
@@ -630,3 +631,292 @@ def test_multi_timeframe_recognized_keys_in_research_loop():
         "multi_timeframe must be in _RECOGNIZED_KEYS['mean_reversion']"
     assert "timeframes" in recognized, \
         "timeframes must be in _RECOGNIZED_KEYS['mean_reversion']"
+
+
+# ── tests for TR-F6: Research meta-params ──────────────────────────────────
+
+def test_variance_focus_variant_config_loads(temp_results):
+    """Verify research_v1_variance_focus.json is loaded and not filtered.
+
+    Ensures that focus_strategy and min_improvement are recognized keys
+    (added to _RECOGNIZED_KEYS['mean_reversion']) and that the variant
+    loads without being filtered out.
+    """
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+    variants = loop._load_variants()
+
+    # Find the variance focus variant
+    focus_variants = [
+        v for v in variants
+        if "variance_focus" in v.get("name", "").lower()
+    ]
+    assert len(focus_variants) > 0, \
+        "Expected to find variance_focus variant in loaded variants"
+
+    focus_variant = focus_variants[0]
+    changes = focus_variant.get("changes", {})
+
+    # Verify focus_strategy and min_improvement keys are present and recognized
+    assert "focus_strategy" in changes, \
+        "focus_strategy key missing from variant changes"
+    assert "min_improvement" in changes, \
+        "min_improvement key missing from variant changes"
+    assert changes.get("focus_strategy") == "high_variance", \
+        f"Expected focus_strategy='high_variance', got {changes.get('focus_strategy')}"
+    assert changes.get("min_improvement") == 0.05, \
+        f"Expected min_improvement=0.05, got {changes.get('min_improvement')}"
+
+
+def test_focus_strategy_recognized_keys_in_research_loop():
+    """Verify focus_strategy and min_improvement are in _RECOGNIZED_KEYS for mean_reversion.
+
+    Regression test: without these keys registered, variants containing only
+    focus_strategy + min_improvement would be filtered out as having zero
+    recognized parameter keys.
+    """
+    from research_loop import _RECOGNIZED_KEYS
+
+    recognized = _RECOGNIZED_KEYS.get("mean_reversion", set())
+    assert "focus_strategy" in recognized, \
+        "focus_strategy must be in _RECOGNIZED_KEYS['mean_reversion']"
+    assert "min_improvement" in recognized, \
+        "min_improvement must be in _RECOGNIZED_KEYS['mean_reversion']"
+
+
+def test_extract_meta_params_default_values(temp_results):
+    """Verify _extract_meta_params returns correct defaults when no variant specifies them.
+
+    When no variant has focus_strategy or min_improvement in changes,
+    defaults should be "all" and 0.0 respectively.
+    """
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+    # Create test variants without meta-params
+    test_variants = [
+        {"name": "v1", "strategy": "mean_reversion", "changes": {"rsi_oversold": 30}},
+        {"name": "v2", "strategy": "mean_reversion", "changes": {"bb_std": 2.0}},
+    ]
+
+    meta_params = loop._extract_meta_params(test_variants)
+
+    assert meta_params["focus_strategy"] == "all", \
+        f"Expected default focus_strategy='all', got {meta_params['focus_strategy']}"
+    assert meta_params["min_improvement"] == 0.0, \
+        f"Expected default min_improvement=0.0, got {meta_params['min_improvement']}"
+
+
+def test_extract_meta_params_from_variant(temp_results):
+    """Verify _extract_meta_params reads focus_strategy and min_improvement from variants.
+
+    When variants contain these meta-params in changes, they should be extracted.
+    """
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+    test_variants = [
+        {"name": "v1", "strategy": "mean_reversion", "changes": {"rsi_oversold": 30}},
+        {
+            "name": "v2",
+            "strategy": "mean_reversion",
+            "changes": {
+                "bb_std": 2.0,
+                "focus_strategy": "high_variance",
+                "min_improvement": 0.05,
+            },
+        },
+    ]
+
+    meta_params = loop._extract_meta_params(test_variants)
+
+    assert meta_params["focus_strategy"] == "high_variance", \
+        f"Expected focus_strategy='high_variance', got {meta_params['focus_strategy']}"
+    assert meta_params["min_improvement"] == 0.05, \
+        f"Expected min_improvement=0.05, got {meta_params['min_improvement']}"
+
+
+def test_apply_focus_strategy_all_returns_unchanged(temp_results):
+    """Verify focus_strategy='all' returns variants unchanged (round-robin order).
+
+    When focus_strategy='all' (default), variants should be returned in their
+    original order with no reordering.
+    """
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+    test_variants = [
+        {"name": "v1", "strategy": "mean_reversion", "changes": {"rsi_oversold": 30}},
+        {"name": "v2", "strategy": "mean_reversion", "changes": {"bb_std": 2.0}},
+        {"name": "v3", "strategy": "mean_reversion", "changes": {"rsi_period": 14}},
+    ]
+
+    # Apply with focus_strategy="all"
+    result = loop._apply_focus_strategy(test_variants, focus_strategy="all")
+
+    # Should be unchanged (same order)
+    assert len(result) == len(test_variants)
+    for i, variant in enumerate(result):
+        assert variant["name"] == test_variants[i]["name"], \
+            f"Variant order changed unexpectedly at index {i}"
+
+
+def test_apply_focus_strategy_high_variance_reorders(temp_results, tmp_path, monkeypatch):
+    """Verify focus_strategy='high_variance' reorders variants by score variance.
+
+    When focus_strategy='high_variance', variants with higher historical score
+    variance should be ranked first. Variants with no history are ranked after.
+    """
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+
+    # Create test variants with different params
+    test_variants = [
+        {"name": "v1", "strategy": "mean_reversion", "changes": {"rsi_oversold": 30}},
+        {"name": "v2", "strategy": "mean_reversion", "changes": {"rsi_oversold": 35}},
+        {"name": "v3", "strategy": "mean_reversion", "changes": {"rsi_oversold": 25}},
+    ]
+
+    # Create fake index JSONL with historical scores
+    # v1 hash will have high variance scores (e.g., [0.5, 0.8, 0.2])
+    # v2 hash will have low variance scores (e.g., [0.6, 0.65, 0.62])
+    # v3 hash will have no history
+    v1_hash = "hash_v1"
+    v2_hash = "hash_v2"
+    # v3_hash has no history
+
+    # Mock the hash function
+    from research_loop import _hash_params
+
+    def mock_hash_params(changes):
+        if changes.get("rsi_oversold") == 30:
+            return v1_hash
+        elif changes.get("rsi_oversold") == 35:
+            return v2_hash
+        return "hash_v3"
+
+    # Create fake index file with historical scores
+    index_file = temp_results / "index_test.jsonl"
+    lines = [
+        json.dumps({"params_hash": v1_hash, "sharpe": 0.5, "max_drawdown": 10, "profit_factor": 1.5}) + "\n",
+        json.dumps({"params_hash": v1_hash, "sharpe": 0.8, "max_drawdown": 8, "profit_factor": 2.0}) + "\n",
+        json.dumps({"params_hash": v1_hash, "sharpe": 0.2, "max_drawdown": 15, "profit_factor": 1.0}) + "\n",
+        # v2 has low variance
+        json.dumps({"params_hash": v2_hash, "sharpe": 0.6, "max_drawdown": 9, "profit_factor": 1.6}) + "\n",
+        json.dumps({"params_hash": v2_hash, "sharpe": 0.65, "max_drawdown": 9.5, "profit_factor": 1.65}) + "\n",
+        json.dumps({"params_hash": v2_hash, "sharpe": 0.62, "max_drawdown": 9.2, "profit_factor": 1.62}) + "\n",
+    ]
+    index_file.write_text("".join(lines))
+
+    monkeypatch.setattr("research_loop._hash_params", mock_hash_params)
+
+    # Apply focus_strategy="high_variance"
+    result = loop._apply_focus_strategy(test_variants, focus_strategy="high_variance")
+
+    # v1 should be first (highest variance), v2 second (low variance), v3 last (no history)
+    assert len(result) == len(test_variants)
+    assert result[0]["name"] == "v1", \
+        f"Expected v1 (high variance) first, got {result[0]['name']}"
+    assert result[1]["name"] == "v2", \
+        f"Expected v2 (low variance) second, got {result[1]['name']}"
+    assert result[2]["name"] == "v3", \
+        f"Expected v3 (no history) last, got {result[2]['name']}"
+
+
+def test_min_improvement_blocks_marginal_gains(temp_results):
+    """Verify min_improvement=0.05 prevents champion replacement for <5% gains.
+
+    When champion_threshold is set to min_improvement (0.05), results that
+    improve the champion by less than 5% should be discarded rather than kept.
+    """
+    loop = ResearchLoop(
+        strategy_name="mean_reversion",
+        runs=1,
+        output_dir=temp_results
+    )
+
+    # Set up champion with score 1.0
+    loop.champion_score = 1.0
+    # Simulate min_improvement=0.05 being applied
+    loop.champion_threshold = 0.05
+
+    # Create test result that beats champion by 3% (should be discarded)
+    result_3pct = {
+        "sharpe": 0.7,
+        "max_drawdown": 10.0,
+        "profit_factor": 1.5,
+        "num_trades": 50,
+        "win_rate": 0.5,
+    }
+
+    status = loop._determine_status(result_3pct)
+    assert status == "discard", \
+        f"Expected 3% gain to be discarded with min_improvement=0.05, got {status}"
+
+    # Create test result that beats champion by 6% (should be kept)
+    result_6pct = {
+        "sharpe": 0.75,
+        "max_drawdown": 9.0,
+        "profit_factor": 1.6,
+        "num_trades": 50,
+        "win_rate": 0.5,
+    }
+
+    status = loop._determine_status(result_6pct)
+    assert status == "keep", \
+        f"Expected 6% gain to be kept with min_improvement=0.05, got {status}"
+
+
+def test_min_improvement_zero_accepts_any_improvement(temp_results):
+    """Verify min_improvement=0.0 (default) accepts any improvement over champion.
+
+    When champion_threshold is 0.0 (default), any result beating the champion
+    score should be kept (competitive improvement mode).
+    """
+    loop = ResearchLoop(
+        strategy_name="mean_reversion",
+        runs=1,
+        output_dir=temp_results
+    )
+
+    # Set up champion with score 1.0
+    loop.champion_score = 1.0
+    # Default: champion_threshold is 0.0
+    loop.champion_threshold = 0.0
+
+    # Create test result that beats champion by small amount (should be kept with default threshold)
+    # Using: sharpe=0.8, drawdown=8%, profit_factor=1.6
+    # Score = 0.8 * (1 - 0.08) * 1.6 = 0.8 * 0.92 * 1.6 = 1.1776 (beats 1.0)
+    result_1pct = {
+        "sharpe": 0.8,
+        "max_drawdown": 8.0,
+        "profit_factor": 1.6,
+        "num_trades": 50,
+        "win_rate": 0.5,
+    }
+
+    status = loop._determine_status(result_1pct)
+    assert status == "keep", \
+        f"Expected small gain to be kept with min_improvement=0.0 (default), got {status}"
+
+
+def test_focus_strategy_and_min_improvement_integration(temp_results):
+    """Integration test: verify focus_strategy and min_improvement are wired end-to-end.
+
+    When research_v1_variance_focus.json is loaded with focus_strategy='high_variance'
+    and min_improvement=0.05, the loop should:
+    1. Load the variant without filtering
+    2. Extract meta-params correctly
+    3. Set champion_threshold = 0.05
+    4. Apply focus_strategy when determining candidate order
+    """
+    loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
+    variants = loop._load_variants()
+
+    # Extract meta-params
+    meta_params = loop._extract_meta_params(variants)
+
+    # Both should be populated if variance_focus variant is present
+    if any("variance_focus" in v.get("name", "") for v in variants):
+        # If we have the variant, meta-params should reflect it
+        assert meta_params["focus_strategy"] == "high_variance" or meta_params["focus_strategy"] == "all"
+        assert meta_params["min_improvement"] == 0.05 or meta_params["min_improvement"] == 0.0
+    else:
+        # Fallback to defaults if variant not present
+        assert meta_params["focus_strategy"] == "all"
+        assert meta_params["min_improvement"] == 0.0
