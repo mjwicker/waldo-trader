@@ -916,6 +916,7 @@ class ResearchLoop:
 
         Index file: results/index_YYYYMMDD.jsonl (one JSON object per line).
         """
+        status = result.get("status", "unknown")
         row = {
             "run_id": result.get("run_id", ""),
             "strategy": result.get("strategy", ""),
@@ -928,7 +929,8 @@ class ResearchLoop:
             "total_return": result.get("total_return", 0.0),
             "num_trades": result.get("num_trades", 0),
             "elapsed_seconds": result.get("elapsed_seconds", 0.0),
-            "status": result.get("status", "unknown"),
+            "status": status,
+            "error": result.get("error", "") if status in ("crash", "error", "timeout") else "",
         }
         index_path = self.output_dir / f"index_{self.session_id}.jsonl"
         with open(index_path, "a") as f:
@@ -1572,9 +1574,14 @@ class ResearchLoop:
                         if result["status"] not in ("crash", "timeout")
                         else "n/a"
                     )
+                    error_str = (
+                        f" err={result.get('error', '')[:80]}"
+                        if result["status"] in ("crash", "timeout", "error") and result.get("error")
+                        else ""
+                    )
                     print(
                         f"  [{family}] {mutated.get('name', '?')} iter={i+1} [{effective_mode}] "
-                        f"PortfolioSharpe={sharpe_str} status={result['status']}"
+                        f"PortfolioSharpe={sharpe_str} status={result['status']}{error_str}"
                     )
                     self._save_json_result(result)
 
