@@ -63,6 +63,7 @@ from strategies.mean_reversion import MeanReversionStrategy  # noqa: E402
 from alpaca_client import AlpacaPaperClient  # noqa: E402
 from preflight import run_gates  # noqa: E402
 from trading_calendar import is_trading_day  # noqa: E402
+from portfolio.manager import PortfolioManager  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -104,22 +105,6 @@ def dataframe_to_strategy_format(market_data: dict) -> dict:
             bar_time = bar_time.to_pydatetime()
         result[symbol] = {"prices": prices, "volumes": volumes, "bar_time": bar_time}
     return result
-
-
-# ---------------------------------------------------------------------------
-# Position sizing
-# ---------------------------------------------------------------------------
-
-CASH_RESERVE = 0.20   # keep 20 % of buying power in reserve
-
-
-def compute_qty(buying_power: float, price: float, num_signals: int) -> float:
-    """Equal-weight allocation across all buy signals with 20 % cash reserve."""
-    if num_signals == 0 or price <= 0:
-        return 0.0
-    allocatable = buying_power * (1.0 - CASH_RESERVE)
-    per_signal  = allocatable / num_signals
-    return per_signal / price
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +179,7 @@ def main() -> int:
 
     # ── 5. Connect to Alpaca ─────────────────────────────────────────────
     client: AlpacaPaperClient | None = None
-    buying_power = 0.0
+    settled_cash = 0.0
     current_positions: dict[str, float] = {}
     market_open = True  # default for dry-run; real value set below for live
 
@@ -219,7 +204,7 @@ def main() -> int:
         if "error" in account:
             print(f"[ERROR] Could not fetch account: {account['error']}")
             return 1
-        buying_power = account.get("buying_power", 0.0)
+        settled_cash = client.get_settled_cash()
 
         ok, raw_positions = client.try_get_positions()
         if not ok:
@@ -227,11 +212,11 @@ def main() -> int:
             return 1
         for p in raw_positions:
             current_positions[p["symbol"]] = float(p["qty"])
-        print(f"Alpaca account: buying_power=${buying_power:,.2f}  "
+        print(f"Alpaca account: settled_cash=${settled_cash:,.2f}  "
               f"open positions={len(current_positions)}\n")
     else:
-        buying_power = 100_000.0   # simulated capital for dry-run display
-        print(f"Dry-run: simulating ${buying_power:,.0f} buying power\n")
+        settled_cash = 100_000.0   # simulated capital for dry-run display
+        print(f"Dry-run: simulating ${settled_cash:,.0f} settled cash\n")
 
     # ── 6. Generate signals (champion family for entries; both for exits) ──────────
     # Champion params drive the champion family (entries + intra-family exits).
@@ -290,16 +275,23 @@ def main() -> int:
 
     if not signals:
         print("No signals today. Nothing to submit.")
-        _append_log(strategy_name, params, signals, buying_power, dry_run=args.dry_run, phase=args.phase)
+        _append_log(strategy_name, params, signals, settled_cash, dry_run=args.dry_run, phase=args.phase)
         return 0
 
     # ── 7. Size and submit orders ────────────────────────────────────────
+    pm = PortfolioManager()
     orders_submitted = []
     orders_skipped   = []
 
+    if buy_signals and not pm.can_trade(settled_cash):
+        print(f"[SKIP] Insufficient settled cash (${settled_cash:,.2f}) to meet minimum trade size. No buys submitted.")
+        buy_signals = []
+        signals = sell_signals
+
     for sig in signals:
         if sig.action == "buy":
-            qty = compute_qty(buying_power, sig.price, len(buy_signals))
+            fractionable = client.is_fractionable(sig.symbol) if client else True
+            qty = pm.compute_position_size(settled_cash, len(buy_signals), sig.price, fractionable)
             if qty < 0.001:
                 orders_skipped.append((sig.symbol, "qty too small"))
                 continue
@@ -338,13 +330,13 @@ def main() -> int:
     print(f"\n✓ {len(orders_submitted)} order(s) submitted, {len(orders_skipped)} skipped.")
 
     # ── 8. Log to Wiki/log.md ────────────────────────────────────────────
-    _append_log(strategy_name, params, signals, buying_power,
+    _append_log(strategy_name, params, signals, settled_cash,
                 orders=orders_submitted, dry_run=args.dry_run, phase=args.phase)
 
     return 0
 
 
-def _append_log(strategy: str, params: dict, signals, buying_power: float,
+def _append_log(strategy: str, params: dict, signals, settled_cash: float,
                 orders: list | None = None, dry_run: bool = False, phase: str = "close") -> None:
     """Prepend a one-line summary entry to Wiki/log.md."""
     if not _WIKI_LOG.exists():
