@@ -119,11 +119,16 @@ def main() -> int:
                         help="Skip market-hours gate (use for manual after-close runs)")
     parser.add_argument("--phase", choices=["open", "mid", "close"], default="close",
                         help="Execution phase: 'open' (beginning of day), 'mid' (middle), 'close' (end of day / market close)")
+    parser.add_argument("--liquidate", action="store_true",
+                        help="Force-sell all open positions regardless of strategy signals. Ignores buy signals. Use to exit all positions manually.")
     args = parser.parse_args()
 
     print(f"\n{'='*60}")
     print(f"WaldoTrader Live Executor — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"Mode: {'DRY RUN' if args.dry_run else 'LIVE PAPER'}  Phase: {args.phase.upper()}")
+    mode_label = "DRY RUN" if args.dry_run else "LIVE PAPER"
+    if args.liquidate:
+        mode_label += " [LIQUIDATE ALL]"
+    print(f"Mode: {mode_label}  Phase: {args.phase.upper()}")
     print(f"{'='*60}\n")
 
     # ── 1. Preflight gates ───────────────────────────────────────────────
@@ -266,6 +271,24 @@ def main() -> int:
     # Entries: champion family only. Exits: both families.
     buy_signals  = [s for s in champ_signals if s.action == "buy"]
     sell_signals = [s for s in champ_signals if s.action == "sell"] + off_sell_signals
+
+    if args.liquidate:
+        # Override all signals: force-sell every open position at current market price.
+        from strategies.base import TradeSignal  # noqa: E402
+        all_symbols = {**dataframe_to_strategy_format(raw_data)}
+        liquidate_signals = []
+        for sym, qty in current_positions.items():
+            price = all_symbols[sym]["prices"][-1] if sym in all_symbols else 0.0
+            liquidate_signals.append(TradeSignal(
+                symbol=sym, action="sell", quantity=qty, price=price,
+                reason="--liquidate flag: force-exit all positions",
+                timestamp=datetime.now(),
+            ))
+        buy_signals  = []
+        sell_signals = liquidate_signals
+        print(f"[LIQUIDATE] Overriding signals — force-selling {len(liquidate_signals)} position(s): "
+              f"{[s.symbol for s in liquidate_signals]}")
+
     signals      = buy_signals + sell_signals
 
     print(f"Signals generated: {len(buy_signals)} buy / {len(sell_signals)} sell")
