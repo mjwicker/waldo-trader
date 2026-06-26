@@ -733,13 +733,14 @@ class Backtester:
             # Using the final-bar price for all bars is a lookahead bug: positions
             # entered above the terminal price produce permanently negative unrealized
             # P&L, collapsing equity to ~0 even when the portfolio holds real value.
-            unrealized_pl = 0.0
+            market_value = 0.0
             for symbol, position in self.positions.items():
                 sym_prices = historical_data.get(symbol, {}).get("prices", [])
-                current_price = sym_prices[i] if i < len(sym_prices) else 0.0
-                unrealized_pl += position.quantity * (current_price - position.entry_price)
+                # fallback to entry_price (not 0.0) if price data runs out
+                current_price = sym_prices[i] if i < len(sym_prices) else position.entry_price
+                market_value += position.quantity * current_price
 
-            equity = self.current_capital + unrealized_pl
+            equity = self.current_capital + market_value
             self.equity_curve.append(equity)
             self.timestamps.append(timestamp)
 

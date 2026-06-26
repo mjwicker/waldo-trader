@@ -732,3 +732,79 @@ def test_backtester_atr_based_equal_capital_deployment():
     # Remaining capital should be at least 20% after first bar buys
     # (end-of-series liquidation will close positions, affecting final capital)
     assert bt.current_capital >= 10_000.0 * 0.2 - 1.0
+
+
+def test_single_buy_ko_equity_on_purchase_day_matches_starting_capital():
+    """Single-buy backtest on e.g. KO (synthetic data using KO symbol name).
+
+    Verifies equity on purchase day ≈ starting capital (no crash to cash remainder).
+    Confirms final total_return unchanged (only the intraperiod equity curve shape
+    during the holding period was corrected by the fix).
+    """
+    # Small synthetic series named "KO" to match the contract spec example.
+    # Buy on the first bar; hold to end (will be force-liquidated).
+    data = create_synth_data(symbol="KO", n=20, price_start=100.0, drift=0.5)
+    # prices[0]=100, prices[19]≈109.5
+
+    class SingleBuyKOStrategy(BaseStrategy):
+        """Emits exactly one buy (auto-sized) on first signal opportunity, never sells."""
+        def __init__(self):
+            super().__init__("SingleBuyKO", {})
+            self._fired = False
+
+        def generate_signals(self, market_data):
+            if not self._fired:
+                self._fired = True
+                p = 100.0
+                ko_data = market_data.get("KO", {})
+                if ko_data.get("prices"):
+                    p = ko_data["prices"][-1]
+                return [TradeSignal(
+                    symbol="KO",
+                    action="buy",
+                    quantity=0.0,  # auto-sized by backtester (~80% of capital)
+                    price=p,
+                    reason="single buy KO for equity curve regression",
+                    timestamp=ko_data.get("bar_time") or datetime(2024, 1, 1),
+                )]
+            return []
+
+    initial = 10_000.0
+    strat = SingleBuyKOStrategy()
+    bt = Backtester(strat, dry_run=True, initial_capital=initial)
+    result = bt.run(data)
+
+    metrics = result["metrics"]
+    eq_curve = result["equity_curve"]
+
+    # equity_curve[0] == initial (pre any bars)
+    # equity_curve[1] is after first bar where buy was processed (purchase day)
+    assert len(eq_curve) >= 2, "Expected equity points for bars"
+    purchase_day_equity = eq_curve[1]
+
+    # With the fix: cash_remaining (20%) + market_value (80% at buy price) == initial
+    # Without fix: would have been ~ current_capital (2000) + 0 (gain=0) == ~2000
+    assert abs(purchase_day_equity - initial) < 1.0, (
+        f"Equity on purchase day {purchase_day_equity:.2f} should be ≈ {initial} "
+        "(full market value, not cash remainder only)"
+    )
+    assert purchase_day_equity > initial * 0.95, (
+        "Purchase-day equity crashed toward cash reserve — equity formula bug regressed"
+    )
+
+    # Final total_return must be computed from post-liquidation equity (unchanged semantics)
+    final_equity = eq_curve[-1]
+    expected_return = ((final_equity - initial) / initial) * 100.0
+    assert metrics["total_return"] == pytest.approx(expected_return), (
+        f"total_return {metrics['total_return']:.4f} must match equity_curve[-1] derivation"
+    )
+
+    # Sanity: for this up-drift case, end return >0 and not the old cash-wipe value
+    assert metrics["total_return"] > 0, (
+        f"total_return={metrics['total_return']:.2f}% should be positive with positive drift"
+    )
+    assert metrics["total_return"] < 20, "Unrealistic return for this short series"
+
+    # Also confirm the early equity (purchase) was not the erroneous low value
+    # (would have been ~20% under old buggy formula)
+    assert min(eq_curve[:3]) > initial * 0.9
