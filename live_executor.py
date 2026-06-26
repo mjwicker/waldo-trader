@@ -279,8 +279,15 @@ def main() -> int:
             print(f"  Off-family exits: {[s.symbol for s in off_sell_signals]}")
 
     # Entries: champion family only. Exits: both families + risk prune.
+    # Prune signals lead so they take priority; dedup by symbol drops later duplicates.
     buy_signals  = [s for s in champ_signals if s.action == "buy"]
-    sell_signals = prune_signals + [s for s in champ_signals if s.action == "sell"] + off_sell_signals
+    _raw_sells   = prune_signals + [s for s in champ_signals if s.action == "sell"] + off_sell_signals
+    _seen_sells: set[str] = set()
+    sell_signals = []
+    for _s in _raw_sells:
+        if _s.symbol not in _seen_sells:
+            sell_signals.append(_s)
+            _seen_sells.add(_s.symbol)
 
     if args.liquidate:
         # Override all signals: force-sell every open position at current market price.
@@ -383,7 +390,8 @@ def _prune_check(settled_cash: float, raw_positions: list, portfolio_value: floa
         with open(_REPO / "config" / "strategies.json") as fh:
             cfg = json.load(fh)
     except Exception:
-        return []
+        print("[WARN] _prune_check: could not read strategies.json — using conservative defaults")
+        cfg = {}  # defaults below match the intended config values; prune check still runs
 
     risk        = cfg.get("risk_management", {})
     oversized   = risk.get("prune_oversized_pct", 50) / 100
