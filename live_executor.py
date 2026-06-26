@@ -64,6 +64,7 @@ from alpaca_client import AlpacaPaperClient  # noqa: E402
 from preflight import run_gates  # noqa: E402
 from trading_calendar import is_trading_day  # noqa: E402
 from portfolio.manager import PortfolioManager  # noqa: E402
+from strategies.base import TradeSignal  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +188,7 @@ def main() -> int:
     settled_cash = 0.0
     current_positions: dict[str, float] = {}
     market_open = True  # default for dry-run; real value set below for live
+    prune_signals: list = []
 
     if not args.dry_run:
         client = AlpacaPaperClient()
@@ -217,7 +219,15 @@ def main() -> int:
             return 1
         for p in raw_positions:
             current_positions[p["symbol"]] = float(p["qty"])
+
+        portfolio_value = account.get("portfolio_value", 0.0)
+        prune_signals = _prune_check(settled_cash, raw_positions, portfolio_value)
+        if prune_signals:
+            print(f"[PRUNE] {len(prune_signals)} position(s) flagged for forced exit — "
+                  f"will be prepended to sell signals")
+
         print(f"Alpaca account: settled_cash=${settled_cash:,.2f}  "
+              f"portfolio_value=${portfolio_value:,.2f}  "
               f"open positions={len(current_positions)}\n")
     else:
         settled_cash = 100_000.0   # simulated capital for dry-run display
@@ -268,13 +278,12 @@ def main() -> int:
         if off_sell_signals:
             print(f"  Off-family exits: {[s.symbol for s in off_sell_signals]}")
 
-    # Entries: champion family only. Exits: both families.
+    # Entries: champion family only. Exits: both families + risk prune.
     buy_signals  = [s for s in champ_signals if s.action == "buy"]
-    sell_signals = [s for s in champ_signals if s.action == "sell"] + off_sell_signals
+    sell_signals = prune_signals + [s for s in champ_signals if s.action == "sell"] + off_sell_signals
 
     if args.liquidate:
         # Override all signals: force-sell every open position at current market price.
-        from strategies.base import TradeSignal  # noqa: E402
         all_symbols = {**dataframe_to_strategy_format(raw_data)}
         liquidate_signals = []
         for sym, qty in current_positions.items():
@@ -357,6 +366,66 @@ def main() -> int:
                 orders=orders_submitted, dry_run=args.dry_run, phase=args.phase)
 
     return 0
+
+
+def _prune_check(settled_cash: float, raw_positions: list, portfolio_value: float) -> list[TradeSignal]:
+    """
+    Inspect open positions for risk violations and return forced-sell signals.
+
+    Triggers (configured in strategies.json → risk_management):
+      1. settled_cash < 0  — account is in margin debt (illegal on a cash account)
+      2. position market value > prune_oversized_pct of portfolio equity
+
+    Prune signals are prepended to sell_signals so they run before strategy exits
+    and cannot be blocked by the buy-side cash guard.
+    """
+    try:
+        with open(_REPO / "config" / "strategies.json") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return []
+
+    risk        = cfg.get("risk_management", {})
+    oversized   = risk.get("prune_oversized_pct", 50) / 100
+    neg_cash    = risk.get("prune_on_negative_cash", True)
+
+    if not raw_positions:
+        return []
+
+    signals = []
+    seen    = set()
+
+    for p in raw_positions:
+        symbol       = p["symbol"]
+        qty          = float(p.get("qty", 0))
+        market_value = float(p.get("market_value", 0))
+        price        = market_value / qty if qty > 0 else 0.0
+
+        if qty <= 0 or symbol in seen:
+            continue
+
+        reasons = []
+
+        if neg_cash and settled_cash < 0:
+            reasons.append(f"settled_cash=${settled_cash:,.2f} — margin debt detected on cash account")
+
+        if portfolio_value > 0 and market_value / portfolio_value > oversized:
+            reasons.append(
+                f"position is {market_value / portfolio_value * 100:.1f}% of portfolio "
+                f"(limit {oversized * 100:.0f}%)"
+            )
+
+        if reasons:
+            reason_str = "; ".join(reasons)
+            print(f"  [PRUNE] {symbol} mkt_val=${market_value:,.2f}: {reason_str}")
+            signals.append(TradeSignal(
+                symbol=symbol, action="sell", quantity=qty, price=price,
+                reason=f"risk prune — {reason_str}",
+                timestamp=datetime.now(),
+            ))
+            seen.add(symbol)
+
+    return signals
 
 
 def _append_log(strategy: str, params: dict, signals, settled_cash: float,
