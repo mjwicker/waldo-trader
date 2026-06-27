@@ -56,7 +56,7 @@ _LOG_DIR.mkdir(exist_ok=True)
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(_REPO))
 
-from prepare import download_data, GROWTH_TICKERS, STABLE_TICKERS  # noqa: E402
+from prepare import download_data, load_screened_tickers  # noqa: E402
 from regime_classifier import classify_candidates, strategy_family_for_regime  # noqa: E402
 from strategies.momentum import MomentumStrategy  # noqa: E402
 from strategies.mean_reversion import MeanReversionStrategy  # noqa: E402
@@ -163,9 +163,10 @@ def main() -> int:
 
     # ── 3. Download / refresh market data ───────────────────────────────
     print("Loading market data...")
+    growth_tickers, stable_tickers = load_screened_tickers()
     raw_data: dict = {}
-    raw_data.update(download_data(GROWTH_TICKERS))
-    raw_data.update(download_data(STABLE_TICKERS))
+    raw_data.update(download_data(growth_tickers))
+    raw_data.update(download_data(stable_tickers))
     print(f"  Loaded {len(raw_data)} symbols\n")
 
     # ── 4. Regime classification ─────────────────────────────────────────
@@ -305,6 +306,35 @@ def main() -> int:
         print(f"[LIQUIDATE] Overriding signals — force-selling {len(liquidate_signals)} position(s): "
               f"{[s.symbol for s in liquidate_signals]}")
 
+    # ── 6b. Sort buy signals by trend score; enforce one-buy-per-session ────
+    # Load trend scores written by trend_finder.py (if available).
+    _trend_scores: dict[str, float] = {}
+    _trend_file = _REPO / "waldotrader_data" / "trend_candidates.json"
+    if _trend_file.exists():
+        try:
+            with _trend_file.open() as _tf:
+                _td = json.load(_tf)
+            for _c in _td.get("candidates", []):
+                _trend_scores[_c["symbol"]] = float(_c.get("score", 0.0))
+        except Exception as _e:
+            print(f"[WARN] Could not load trend scores for buy ranking: {_e}")
+
+    if buy_signals:
+        buy_signals.sort(
+            key=lambda s: _trend_scores.get(s.symbol, float("-inf")),
+            reverse=True,
+        )
+        if len(buy_signals) > 1:
+            queued_buys = buy_signals[1:]
+            buy_signals = [buy_signals[0]]
+            for _q in queued_buys:
+                _qscore = _trend_scores.get(_q.symbol)
+                _score_str = f"{_qscore:.4f}" if _qscore is not None else "n/a"
+                print(
+                    f"  [QUEUED] {_q.symbol} (score={_score_str}) — "
+                    f"queued: insufficient cash for this session"
+                )
+
     signals      = buy_signals + sell_signals
 
     print(f"Signals generated: {len(buy_signals)} buy / {len(sell_signals)} sell")
@@ -371,6 +401,15 @@ def main() -> int:
     # ── 8. Log to Wiki/log.md ────────────────────────────────────────────
     _append_log(strategy_name, params, signals, settled_cash,
                 orders=orders_submitted, dry_run=args.dry_run, phase=args.phase)
+
+    # ── 9. End-of-day equity snapshot (close phase only) ─────────────────
+    # Reuses the already-connected client — no second auth round-trip.
+    if args.phase == "close" and not args.dry_run and client is not None:
+        try:
+            from fetch_live_equity import fetch_and_save
+            fetch_and_save(period="all", client=client)
+        except Exception as e:
+            print(f"[WARN] fetch_live_equity failed (non-fatal): {e}")
 
     return 0
 

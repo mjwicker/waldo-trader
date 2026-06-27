@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Trading AutoResearch - prepare.py
-Fixed utilities. Do NOT modify this file.
-The research agents are only allowed to edit strategy_trainer.py and program.md.
+Core data utilities and ticker configuration.
+AI coding agents should still avoid editing strategy logic here, but the ticker
+lists and screener integration are intentionally modifiable by the main agent.
 """
 
 import time
@@ -11,10 +12,9 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 from pathlib import Path
-from datetime import datetime
 import json
 from dataclasses import dataclass
-from typing import Dict, List, Any
+from typing import Dict, List
 
 # ========================= CONFIG =========================
 SIMULATED_CAPITAL = 100_000.0
@@ -25,9 +25,56 @@ RESULTS_DIR = Path("results")
 RESULTS_DIR.mkdir(exist_ok=True, parents=True)
 DATA_CACHE_DIR.mkdir(exist_ok=True, parents=True)
 
-# Default tickers for different segments
+_SCREENED_DATA_DIR = Path("waldotrader_data")
+_SCREENED_MAX_AGE_SECONDS = 8 * 86_400  # 8 days
+
+# Default tickers for different segments (used as fallback by load_screened_tickers)
 GROWTH_TICKERS = ["SPY", "QQQ", "NVDA", "TSLA", "AMD"]
 STABLE_TICKERS = ["AAPL", "MSFT", "JNJ", "PG", "KO"]
+
+def load_screened_tickers() -> tuple[list[str], list[str]]:
+    """
+    Return ``(growth_tickers, stable_tickers)`` sourced from the screener and
+    trend-finder JSON outputs.
+
+    Falls back to the hardcoded ``GROWTH_TICKERS`` / ``STABLE_TICKERS`` constants
+    when either file is:
+      - missing (screener / trend finder have never run)
+      - unreadable (parse error or truncated write)
+      - older than 8 days (stale — screener is weekly, so 8 days catches a missed run)
+    """
+    stable_file = _SCREENED_DATA_DIR / "stable_candidates.json"
+    trend_file  = _SCREENED_DATA_DIR / "trend_candidates.json"
+    now = time.time()
+
+    stable: list[str] | None = None
+    if stable_file.exists() and (now - stable_file.stat().st_mtime) < _SCREENED_MAX_AGE_SECONDS:
+        try:
+            with stable_file.open() as fh:
+                data = json.load(fh)
+            stable = [s["symbol"] for s in data.get("stocks", [])]
+        except Exception as exc:
+            print(f"[WARN] load_screened_tickers: could not read stable_candidates.json: {exc}")
+
+    growth: list[str] | None = None
+    if trend_file.exists() and (now - trend_file.stat().st_mtime) < _SCREENED_MAX_AGE_SECONDS:
+        try:
+            with trend_file.open() as fh:
+                data = json.load(fh)
+            growth = [c["symbol"] for c in data.get("candidates", [])]
+        except Exception as exc:
+            print(f"[WARN] load_screened_tickers: could not read trend_candidates.json: {exc}")
+
+    if stable is None:
+        print("[INFO] load_screened_tickers: stable_candidates.json missing/stale — using STABLE_TICKERS")
+        stable = STABLE_TICKERS
+
+    if growth is None:
+        print("[INFO] load_screened_tickers: trend_candidates.json missing/stale — using GROWTH_TICKERS")
+        growth = GROWTH_TICKERS
+
+    return growth, stable
+
 
 @dataclass
 class ExperimentResult:

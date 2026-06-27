@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""
+WaldoTrader screener — weekly stable candidate pool.
+
+Downloads S&P 500, Nasdaq 100, and Dow 30 member lists from Wikipedia (cached
+for 7 days), applies stability filters to 60 days of price history, and writes
+up to 20 stocks (max 4 per GICS sector) to waldotrader_data/stable_candidates.json.
+
+Intended to be run weekly (Sunday before research run):
+  30 17 * * 0  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && \\
+               venv/bin/python screener.py >> logs/screener_$(date +%%Y%%m%%d).log 2>&1
+"""
+
+import json
+import logging
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+import pandas as pd
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+_REPO = Path(__file__).resolve().parent
+_DATA_DIR = _REPO / "waldotrader_data"
+_CACHE_DIR = _REPO / "data"
+_MEMBER_CACHE = _DATA_DIR / "index_members_cache.json"
+_CANDIDATES_OUT = _DATA_DIR / "stable_candidates.json"
+_DATA_DIR.mkdir(exist_ok=True)
+_CACHE_DIR.mkdir(exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+MEMBER_CACHE_DAYS = 7
+PRICE_PERIOD = "60d"
+RETURN_STD_THRESHOLD = 0.015   # 1.5% daily return std dev
+MAX_SINGLE_DAY_DROP = -0.05    # -5%
+MIN_DAYS_OF_DATA = 50
+MAX_CANDIDATES = 20
+MAX_PER_SECTOR = 4
+
+
+# ---------------------------------------------------------------------------
+# Index member fetching
+# ---------------------------------------------------------------------------
+
+def _fetch_sp500() -> list[dict[str, str]]:
+    """Fetch S&P 500 members from Wikipedia (Symbol + GICS Sector)."""
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+    html = requests.get(url, timeout=20).text
+    tables = pd.read_html(html)
+    df = tables[0]
+    return [
+        {"symbol": str(row["Symbol"]).replace(".", "-"), "sector": str(row["GICS Sector"])}
+        for _, row in df.iterrows()
+    ]
+
+
+def _fetch_nasdaq100() -> list[dict[str, str]]:
+    """Fetch Nasdaq 100 members from Wikipedia."""
+    url = "https://en.wikipedia.org/wiki/Nasdaq-100"
+    html = requests.get(url, timeout=20).text
+    tables = pd.read_html(html)
+    for tbl in tables:
+        if "Ticker" in tbl.columns:
+            cols: list[str] = [str(c) for c in tbl.columns]
+            sector_col: str | None = next((c for c in cols if "sector" in c.lower()), None)
+            return [
+                {
+                    "symbol": str(row["Ticker"]).replace(".", "-"),
+                    "sector": str(row[sector_col]) if sector_col is not None else "Unknown",
+                }
+                for _, row in tbl.iterrows()
+            ]
+    return []
+
+
+def _fetch_dow30() -> list[dict[str, str]]:
+    """Fetch Dow 30 members from Wikipedia."""
+    url = "https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average"
+    html = requests.get(url, timeout=20).text
+    tables = pd.read_html(html)
+    for tbl in tables:
+        cols_lower = [str(c).lower() for c in tbl.columns]
+        if "ticker" in cols_lower or "symbol" in cols_lower:
+            idx = cols_lower.index("ticker") if "ticker" in cols_lower else cols_lower.index("symbol")
+            sym_col: str = str(tbl.columns[idx])
+            sector_col: str | None = next(
+                (str(tbl.columns[i]) for i, c in enumerate(cols_lower) if "sector" in c), None
+            )
+            return [
+                {
+                    "symbol": str(row[sym_col]).replace(".", "-"),
+                    "sector": str(row[sector_col]) if sector_col is not None else "Unknown",
+                }
+                for _, row in tbl.iterrows()
+            ]
+    return []
+
+
+def load_or_refresh_members() -> list[dict[str, str]]:
+    """
+    Return deduplicated member list (symbol + sector) for S&P 500, Nasdaq 100, Dow 30.
+    Uses the file cache at waldotrader_data/index_members_cache.json if it is younger
+    than MEMBER_CACHE_DAYS; otherwise re-fetches from Wikipedia and updates the cache.
+    """
+    cache_age_limit = MEMBER_CACHE_DAYS * 86400
+    if _MEMBER_CACHE.exists():
+        age = time.time() - _MEMBER_CACHE.stat().st_mtime
+        if age < cache_age_limit:
+            log.info("Using cached index members (age %.1f days)", age / 86400)
+            with _MEMBER_CACHE.open() as fh:
+                return json.load(fh)
+
+    log.info("Fetching index member lists from Wikipedia...")
+    members: dict[str, str] = {}  # symbol → sector (dedup by symbol)
+
+    fetchers = [
+        (_fetch_sp500, "S&P 500"),
+        (_fetch_nasdaq100, "Nasdaq 100"),
+        (_fetch_dow30, "Dow 30"),
+    ]
+    for fetcher, name in fetchers:
+        try:
+            items = fetcher()
+            log.info("  %s: %d symbols", name, len(items))
+            for item in items:
+                sym = item["symbol"]
+                if sym not in members:
+                    members[sym] = item["sector"]
+        except Exception:
+            log.exception("Failed to fetch %s members — skipping", name)
+
+    result = [{"symbol": s, "sector": sec} for s, sec in members.items()]
+    with _MEMBER_CACHE.open("w") as fh:
+        json.dump(result, fh)
+    log.info("Cached %d unique index members", len(result))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Stability scoring
+# ---------------------------------------------------------------------------
+
+def _stability_score(df: pd.DataFrame) -> float | None:
+    """
+    Compute a stability score in [0, 1] for a single symbol's price DataFrame.
+    Returns None if the symbol fails any disqualification criterion:
+      - fewer than MIN_DAYS_OF_DATA rows with valid close prices
+      - daily return standard deviation >= RETURN_STD_THRESHOLD (1.5%)
+      - any single-day return <= MAX_SINGLE_DAY_DROP (-5%)
+    """
+    if df is None or df.empty:
+        return None
+
+    close_col = next((c for c in df.columns if c.lower() == "close"), None)
+    if close_col is None:
+        return None
+
+    prices = df[close_col].dropna()
+    if len(prices) < MIN_DAYS_OF_DATA:
+        return None
+
+    returns = prices.pct_change().dropna()
+    std = float(returns.std())  # pyright: ignore[reportArgumentType]
+
+    if std >= RETURN_STD_THRESHOLD:
+        return None
+    if float(returns.min()) <= MAX_SINGLE_DAY_DROP:  # pyright: ignore[reportArgumentType]
+        return None
+
+    # Score: lower std → higher score; normalised to [0, 1] within [0, threshold]
+    score = 1.0 - (std / RETURN_STD_THRESHOLD)
+    return round(score, 6)
+
+
+# ---------------------------------------------------------------------------
+# Review flag: held positions that no longer pass the filter
+# ---------------------------------------------------------------------------
+
+def _flag_review_positions(scored_set: set[str]) -> None:
+    """
+    Compare current Alpaca positions against the set of symbols that passed the
+    stability filter.  Logs a WARNING for any held symbol not in the set.
+    """
+    config_path = _REPO / "config" / "alpaca.json"
+    if not config_path.exists():
+        log.debug("No Alpaca config found — skipping position review check")
+        return
+    try:
+        sys.path.insert(0, str(_REPO))
+        from alpaca_client import AlpacaPaperClient  # noqa: PLC0415
+        client = AlpacaPaperClient()
+        if client.client is None:
+            log.debug("Alpaca client unavailable — skipping position review check")
+            return
+        ok, positions = client.try_get_positions()
+        if not ok:
+            log.warning("Could not fetch Alpaca positions for review check")
+            return
+        for p in positions:
+            sym = p["symbol"]
+            if sym not in scored_set:
+                log.warning(
+                    "REVIEW — held position %s no longer passes stability filter "
+                    "(may exit next weekly run)",
+                    sym,
+                )
+    except Exception:
+        log.exception("Position review check failed (non-fatal)")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def run_screener() -> None:
+    """Run the full weekly screening pass and write stable_candidates.json."""
+    members = load_or_refresh_members()
+    log.info("Screening %d candidates for stability...", len(members))
+
+    sys.path.insert(0, str(_REPO))
+    from prepare import download_data  # noqa: PLC0415
+
+    scored: list[dict[str, Any]] = []
+    BATCH = 50
+
+    for i in range(0, len(members), BATCH):
+        batch = members[i : i + BATCH]
+        symbols = [m["symbol"] for m in batch]
+        sector_map = {m["symbol"]: m["sector"] for m in batch}
+
+        try:
+            data = download_data(symbols, period=PRICE_PERIOD)
+        except Exception:
+            log.exception("download_data failed for batch starting at index %d — skipping", i)
+            continue
+
+        for sym in symbols:
+            df = data.get(sym)
+            if df is None or df.empty:
+                continue
+            score = _stability_score(df)
+            if score is not None:
+                scored.append({
+                    "symbol": sym,
+                    "score": score,
+                    "sector": sector_map.get(sym, "Unknown"),
+                })
+
+    # Sort by score descending; apply sector concentration cap
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    sector_counts: dict[str, int] = {}
+    selected: list[dict[str, Any]] = []
+    for entry in scored:
+        sec = entry["sector"]
+        if sector_counts.get(sec, 0) >= MAX_PER_SECTOR:
+            continue
+        sector_counts[sec] = sector_counts.get(sec, 0) + 1
+        selected.append(entry)
+        if len(selected) >= MAX_CANDIDATES:
+            break
+
+    log.info(
+        "Selected %d stable candidates (from %d that passed filter, %d total screened)",
+        len(selected),
+        len(scored),
+        len(members),
+    )
+    for entry in selected:
+        log.info("  %s  score=%.4f  sector=%s", entry["symbol"], entry["score"], entry["sector"])
+
+    _flag_review_positions(scored_set={e["symbol"] for e in scored})
+
+    payload = {
+        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
+        "stocks": selected,
+    }
+    with _CANDIDATES_OUT.open("w") as fh:
+        json.dump(payload, fh, indent=2)
+    log.info("Wrote %s", _CANDIDATES_OUT)
+
+
+if __name__ == "__main__":
+    run_screener()

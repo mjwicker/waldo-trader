@@ -1,0 +1,8 @@
+# WaldoTrader crontab additions — TR-5 (Dynamic index screener + trend finder)
+# Review and merge into the system crontab manually:
+#   crontab -e
+#
+# Weekly screener (Sunday 17:30 — 30 min before research run)
+30 17 * * 0    cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python screener.py >> logs/screener_$(date +\%Y\%m\%d).log 2>&1
+# Daily trend scan (weekdays 16:55 — 5 min after close executor)
+55 16 * * 1-5  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python trend_finder.py >> logs/trend_$(date +\%Y\%m\%d).log 2>&1
