@@ -4,7 +4,7 @@
 
 **Location**: `WaldoTrader/`
 **Version**: v0.2.0
-**Test Suite**: 445 tests passing
+**Test Suite**: 467 tests passing
 
 **Key files**:
 - `config/alpaca.json` — API credentials (paper key already saved)
