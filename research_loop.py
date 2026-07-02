@@ -248,7 +248,8 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
         win_rate = len(win_trades) / len(trades) if trades else 0.0
         
         equity_curve = result.get("equity_curve", [SIMULATED_CAPITAL])
-        
+        equity_timestamps = result.get("timestamps", [])
+
         return {
             "run_id": run_id,
             "strategy": variant_config.get("strategy", "unknown"),
@@ -264,6 +265,7 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
             "num_trades": len(trades),
             "avg_trade_duration": metrics.get("avg_trade_duration", 0.0),
             "equity_curve": equity_curve,
+            "equity_timestamps": equity_timestamps,
             "trades": trades,
             "variant_config": variant_config,
             "status": "completed"
@@ -362,6 +364,9 @@ class ResearchLoop:
 
         # Trade count guard
         self.trade_count_threshold = self._compute_trade_count_threshold()
+
+        # Adaptive mutation bounds — loaded from disk, updated each sweep
+        self.exploit_scale, self.explore_scale = self._load_mutation_bounds()
         
     def _load_champion_score(self) -> float:
         """Load the current champion's composite score."""
@@ -391,6 +396,54 @@ class ResearchLoop:
                 pass
         return None
 
+    # ── Adaptive mutation bound defaults and limits ───────────────────────
+    _EXPLOIT_SCALE_DEFAULT = 0.15
+    _EXPLORE_SCALE_DEFAULT = 0.50
+    _SCALE_STEP = 0.05        # how much to grow/shrink each sweep
+    _EXPLOIT_SCALE_MIN = 0.05
+    _EXPLOIT_SCALE_MAX = 0.50
+    _EXPLORE_SCALE_MIN = 0.20
+    _EXPLORE_SCALE_MAX = 1.00
+
+    def _load_mutation_bounds(self) -> tuple[float, float]:
+        """Load exploit/explore scales from disk; return defaults if not found."""
+        bounds_file = self.output_dir / "mutation_bounds.json"
+        if bounds_file.exists():
+            try:
+                with open(bounds_file) as f:
+                    data = json.load(f)
+                return float(data["exploit_scale"]), float(data["explore_scale"])
+            except Exception:
+                pass
+        return self._EXPLOIT_SCALE_DEFAULT, self._EXPLORE_SCALE_DEFAULT
+
+    def _save_mutation_bounds(self, new_champion: bool) -> None:
+        """Adjust and persist exploit/explore scales based on whether a new champion was found.
+
+        Shrinks both bounds by _SCALE_STEP when a champion was found (refine the
+        winning region); grows them when no champion was found (break out and explore).
+        Both values are clamped to their configured min/max to prevent collapse or explosion.
+        """
+        step = self._SCALE_STEP
+        if new_champion:
+            self.exploit_scale = max(self._EXPLOIT_SCALE_MIN, self.exploit_scale - step)
+            self.explore_scale = max(self._EXPLORE_SCALE_MIN, self.explore_scale - step)
+        else:
+            self.exploit_scale = min(self._EXPLOIT_SCALE_MAX, self.exploit_scale + step)
+            self.explore_scale = min(self._EXPLORE_SCALE_MAX, self.explore_scale + step)
+
+        bounds_file = self.output_dir / "mutation_bounds.json"
+        with open(bounds_file, "w") as f:
+            json.dump(
+                {"exploit_scale": round(self.exploit_scale, 4),
+                 "explore_scale": round(self.explore_scale, 4)},
+                f, indent=2,
+            )
+        print(
+            f"Mutation bounds updated ({'↓ new champion' if new_champion else '↑ no champion'}): "
+            f"exploit=±{self.exploit_scale:.0%}  explore=±{self.explore_scale:.0%}"
+        )
+
     def _mutate_variant(
         self,
         variant: Dict,
@@ -407,12 +460,13 @@ class ResearchLoop:
             benchmark every 5th iteration so champion comparisons remain
             anchored to a known reference point.
 
-        exploit — mutate ±15 % around the current champion's parameters.
-            Refines the best-known region of parameter space.
+        exploit — mutate ±exploit_scale around the current champion's parameters.
+            Refines the best-known region of parameter space.  Scale shrinks
+            when champions are found regularly, grows when they are not.
 
-        explore — mutate ±50 % around the static base variant.
+        explore — mutate ±explore_scale around the static base variant.
             Discovers new regions of parameter space that exploitation
-            cannot reach from the current champion.
+            cannot reach from the current champion.  Scale moves with exploit.
 
         Seed is deterministic from (variant name × iteration × idx) so runs
         are reproducible and mutation diffs show up cleanly in audit logs.
@@ -437,7 +491,7 @@ class ResearchLoop:
         if mode != "preserve":
             # exploit mutates around champion; explore mutates around base
             base = (champion_params or changes) if mode == "exploit" else changes
-            scale = 0.15 if mode == "exploit" else 0.50
+            scale = self.exploit_scale if mode == "exploit" else self.explore_scale
 
             # Deterministic seed: unique per (variant, name, iteration, idx) triple.
             # Use a large prime multiplier for iteration so small iteration deltas
@@ -1258,6 +1312,28 @@ class ResearchLoop:
         # Restore champion_threshold that may have been overridden by min_improvement (TR-F6)
         self.champion_threshold = saved_threshold
 
+        # POST-LOOP RELABEL: replace per-iteration keep/discard labels with a
+        # relative-percentile label so at least the top quartile of each sweep
+        # is preserved regardless of whether any result beats the all-time champion.
+        # Crash statuses are left untouched; champion promotion logic (below) is
+        # unaffected because it uses composite_score directly, not status.
+        completed_scores = [
+            r.get("composite_score", 0.0)
+            for r in all_results
+            if r["status"] != "crash"
+        ]
+        if completed_scores:
+            cutoff = float(np.percentile(completed_scores, 75))
+            for r in all_results:
+                if r["status"] == "crash":
+                    continue
+                r["status"] = "keep" if r.get("composite_score", 0.0) >= cutoff else "discard"
+
+        # Recompute tallies from relabeled statuses
+        keep_count = sum(1 for r in all_results if r["status"] == "keep")
+        discard_count = sum(1 for r in all_results if r["status"] == "discard")
+        crash_count = sum(1 for r in all_results if r["status"] == "crash")
+
         # Save TSV summary
         tsv_path = self._save_tsv_result(all_results)
         print(f"\n{'='*60}")
@@ -1275,12 +1351,17 @@ class ResearchLoop:
             )
 
             # Update champion if best is better
-            if best.get("composite_score", 0) > self.champion_score:
+            found_new_champion = best.get("composite_score", 0) > self.champion_score
+            if found_new_champion:
                 print(
                     f"New champion! Score {best.get('composite_score', 0):.4f} "
                     f"> {self.champion_score:.4f}"
                 )
                 self._update_champion(best)
+
+            # Adaptive mutation bounds: shrink when we found a champion (refine),
+            # grow when we didn't (escape local optima).
+            self._save_mutation_bounds(new_champion=found_new_champion)
 
         # Compute sweep cost metrics (elapsed + variant composition) for observability
         metrics = self._compute_sweep_metrics(all_results, variants)

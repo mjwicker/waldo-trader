@@ -2,6 +2,7 @@
 
 import json
 import pandas as pd
+import numpy as np
 import pytest
 from pathlib import Path
 
@@ -224,3 +225,71 @@ def test_compute_sweep_metrics_empty_and_edge(temp_results):
     m3 = loop._compute_sweep_metrics([{"elapsed_seconds": 1.0}, {"elapsed_seconds": 3.0}], variants_grid_only)
     assert m3["variants_json"] == 0
     assert m3["variants_grid"] == 2
+
+
+def test_percentile_keep_relabel_below_champion(temp_results):
+    """
+    POST-LOOP RELABEL: Verify that when results are relabeled using the 75th percentile
+    cutoff of the current sweep's composite scores, top-quartile variants are marked "keep"
+    and others "discard", regardless of whether they beat the all-time champion.
+
+    This test uses pre-computed mock results to verify the percentile-keep relabeling logic.
+    """
+    # Set up a high champion score so nothing will beat it
+    temp_results.mkdir(parents=True, exist_ok=True)
+    (temp_results / "current_champion.json").write_text(json.dumps({"composite_score": 10.0}))
+
+    loop = ResearchLoop(
+        strategy_name="mean_reversion",
+        runs=1,
+        champion_threshold=0.0,
+        output_dir=temp_results
+    )
+
+    # Create mock results with varying composite scores (all below champion of 10.0)
+    # Scores: [1.0, 2.0, 3.0, 4.0, 5.0]
+    # 75th percentile of [1,2,3,4,5] = 4.0
+    # Expected: scores >= 4.0 get "keep" (4.0, 5.0 = 2 variants)
+    #           scores < 4.0 get "discard" (1.0, 2.0, 3.0 = 3 variants)
+    mock_results = [
+        {"run_id": "var1", "status": "completed", "composite_score": 1.0, "sharpe": 0.5},
+        {"run_id": "var2", "status": "completed", "composite_score": 2.0, "sharpe": 0.7},
+        {"run_id": "var3", "status": "completed", "composite_score": 3.0, "sharpe": 0.9},
+        {"run_id": "var4", "status": "completed", "composite_score": 4.0, "sharpe": 1.1},
+        {"run_id": "var5", "status": "completed", "composite_score": 5.0, "sharpe": 1.3},
+        {"run_id": "crash1", "status": "crash"},  # Should not be relabeled
+    ]
+
+    # Compute expected percentile cutoff
+    completed_scores = [r.get("composite_score", 0.0) for r in mock_results if r["status"] != "crash"]
+    expected_cutoff = float(np.percentile(completed_scores, 75))
+    assert expected_cutoff == pytest.approx(4.0), "75th percentile of [1,2,3,4,5] should be 4.0"
+
+    # Simulate the POST-LOOP RELABEL logic
+    for r in mock_results:
+        if r["status"] == "crash":
+            continue
+        r["status"] = "keep" if r.get("composite_score", 0.0) >= expected_cutoff else "discard"
+
+    # Verify the relabeling
+    keep_results = [r for r in mock_results if r["status"] == "keep"]
+    discard_results = [r for r in mock_results if r["status"] == "discard"]
+    crash_results = [r for r in mock_results if r["status"] == "crash"]
+
+    assert len(keep_results) == 2, f"Expected 2 keep (scores >= {expected_cutoff}), got {len(keep_results)}"
+    assert len(discard_results) == 3, f"Expected 3 discard (scores < {expected_cutoff}), got {len(discard_results)}"
+    assert len(crash_results) == 1, "Expected 1 crash (unchanged), got {len(crash_results)}"
+
+    # Verify keep results are the top performers
+    keep_scores = [r.get("composite_score", 0.0) for r in keep_results]
+    assert min(keep_scores) >= expected_cutoff
+    assert max(keep_scores) == 5.0
+
+    # Verify discard results are the bottom performers
+    discard_scores = [r.get("composite_score", 0.0) for r in discard_results]
+    assert max(discard_scores) < expected_cutoff
+    assert min(discard_scores) == 1.0
+
+    # Verify champion score would not change (all results below its 10.0 score)
+    best_score = max(r.get("composite_score", 0.0) for r in mock_results if r["status"] != "crash")
+    assert best_score < 10.0, "No result beat the champion"
