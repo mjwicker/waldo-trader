@@ -218,6 +218,12 @@ class RegimeStateStore:
     def clear(self, symbol: str) -> None:
         self._data.pop(symbol, None)
 
+    def update_index_signal(self, symbol: str, index_vote: Optional[str]) -> None:
+        """Record the macro index signal used in the most recent classification."""
+        entry = dict(self._data.get(symbol, {}))
+        entry["last_index_signal"] = index_vote if index_vote is not None else "abstain"
+        self._data[symbol] = entry
+
 
 # ── Volatility override helpers ────────────────────────────────────────────
 
@@ -597,6 +603,7 @@ def classify_candidates(
             regimes[symbol] = override
         else:
             regimes[symbol] = classify_regime(prices, highs, lows, index_vote=macro_vote)
+        state_store.update_index_signal(symbol, macro_vote)
 
     state_store.save()
     return regimes
