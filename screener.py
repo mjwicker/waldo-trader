@@ -43,6 +43,12 @@ _CANDIDATES_OUT = _DATA_DIR / "stable_candidates.json"
 _DATA_DIR.mkdir(exist_ok=True)
 _CACHE_DIR.mkdir(exist_ok=True)
 
+# Wikipedia returns 403 Forbidden to requests with no User-Agent (robot policy,
+# see https://w.wiki/4wJS) — found 2026-07-03 while debugging why this script
+# had never successfully written a candidate file. A descriptive UA identifying
+# the tool and its non-commercial/personal-research purpose satisfies the policy.
+_WIKI_HEADERS = {"User-Agent": "WaldoTraderScreener/1.0 (personal research tool; non-commercial)"}
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -62,7 +68,7 @@ MAX_PER_SECTOR = 4
 def _fetch_sp500() -> list[dict[str, str]]:
     """Fetch S&P 500 members from Wikipedia (Symbol + GICS Sector)."""
     url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-    html = requests.get(url, timeout=20).text
+    html = requests.get(url, timeout=20, headers=_WIKI_HEADERS).text
     tables = pd.read_html(html)
     df = tables[0]
     return [
@@ -74,7 +80,7 @@ def _fetch_sp500() -> list[dict[str, str]]:
 def _fetch_nasdaq100() -> list[dict[str, str]]:
     """Fetch Nasdaq 100 members from Wikipedia."""
     url = "https://en.wikipedia.org/wiki/Nasdaq-100"
-    html = requests.get(url, timeout=20).text
+    html = requests.get(url, timeout=20, headers=_WIKI_HEADERS).text
     tables = pd.read_html(html)
     for tbl in tables:
         if "Ticker" in tbl.columns:
@@ -93,7 +99,7 @@ def _fetch_nasdaq100() -> list[dict[str, str]]:
 def _fetch_dow30() -> list[dict[str, str]]:
     """Fetch Dow 30 members from Wikipedia."""
     url = "https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average"
-    html = requests.get(url, timeout=20).text
+    html = requests.get(url, timeout=20, headers=_WIKI_HEADERS).text
     tables = pd.read_html(html)
     for tbl in tables:
         cols_lower = [str(c).lower() for c in tbl.columns]
