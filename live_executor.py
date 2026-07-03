@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import faulthandler
 from datetime import datetime
@@ -111,6 +112,42 @@ def dataframe_to_strategy_format(market_data: dict) -> dict:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+def _refresh_command_center() -> None:
+    """Run the Command Center indexer to keep state.json current after data changes."""
+    indexer = _REPO.parent / "waldo-command-center" / "indexer.py"
+    if not indexer.exists():
+        print(f"[WARN] Command Center indexer not found at {indexer} — skipping state.json refresh")
+        return
+    try:
+        result = subprocess.run(
+            [sys.executable, str(indexer)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode == 0:
+            print("[INFO] Command Center state.json refreshed.")
+        else:
+            print(f"[WARN] indexer exited {result.returncode}: {result.stderr[:200]}")
+    except Exception as e:
+        print(f"[WARN] Command Center indexer failed (non-fatal): {e}")
+
+
+def _snapshot_equity(dry_run: bool, client) -> None:
+    """Equity snapshot + Command Center refresh — must run every phase, signals or
+    not. 2026-07-02 fix: this used to live only after order submission, so a
+    signal-less day (the common case) returned early and skipped it — silently
+    freezing the live equity chart for as long as no trades fired, which turned
+    out to be the entire week leading up to this fix.
+    """
+    if dry_run or client is None:
+        return
+    try:
+        from fetch_live_equity import fetch_and_save
+        fetch_and_save(period="all", client=client)
+    except Exception as e:
+        print(f"[WARN] fetch_live_equity failed (non-fatal): {e}")
+    _refresh_command_center()
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="WaldoTrader phased live executor (open/mid/close)")
@@ -345,6 +382,7 @@ def main() -> int:
     if not signals:
         print("No signals today. Nothing to submit.")
         _append_log(strategy_name, params, signals, settled_cash, dry_run=args.dry_run, phase=args.phase)
+        _snapshot_equity(args.dry_run, client)
         return 0
 
     # ── 7. Size and submit orders ────────────────────────────────────────
@@ -402,14 +440,9 @@ def main() -> int:
     _append_log(strategy_name, params, signals, settled_cash,
                 orders=orders_submitted, dry_run=args.dry_run, phase=args.phase)
 
-    # ── 9. End-of-day equity snapshot (close phase only) ─────────────────
+    # ── 9. Equity snapshot + dashboard refresh (every phase, signals or not) ─
     # Reuses the already-connected client — no second auth round-trip.
-    if args.phase == "close" and not args.dry_run and client is not None:
-        try:
-            from fetch_live_equity import fetch_and_save
-            fetch_and_save(period="all", client=client)
-        except Exception as e:
-            print(f"[WARN] fetch_live_equity failed (non-fatal): {e}")
+    _snapshot_equity(args.dry_run, client)
 
     return 0
 
