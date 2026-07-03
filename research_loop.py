@@ -288,6 +288,56 @@ def _hash_params(params: Dict) -> str:
     return hashlib.md5(param_str.encode()).hexdigest()[:8]
 
 
+def _compute_per_symbol_scores(trades: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Compute per-symbol trade statistics from a portfolio backtest's trades list.
+
+    Groups sell trades by symbol and computes win_rate, profit_factor, and net_pnl
+    for each.  Used only for analysis logging — scoring always uses the
+    portfolio-level Sharpe from the combined equity curve (TR-1).
+
+    Args:
+        trades: List of trade dicts from Backtester.run() (each has 'symbol',
+                'action', and 'pnl' keys).
+
+    Returns:
+        Dict mapping symbol → {num_trades, win_rate, profit_factor, net_pnl}.
+        Returns an empty dict if trades is empty or None.
+    """
+    if not trades:
+        return {}
+
+    symbol_pnls: Dict[str, List[float]] = {}
+    for trade in trades:
+        if trade.get("action") != "sell":
+            continue
+        sym = trade.get("symbol")
+        if not sym:
+            continue
+        symbol_pnls.setdefault(sym, []).append(float(trade.get("pnl", 0.0)))
+
+    per_sym: Dict[str, Dict[str, Any]] = {}
+    for symbol, pnls in symbol_pnls.items():
+        if not pnls:
+            continue
+        wins = [p for p in pnls if p > 0]
+        losses = [p for p in pnls if p <= 0]
+        total_wins = sum(wins)
+        total_losses = abs(sum(losses))
+        if total_losses > 0:
+            pf: float = total_wins / total_losses
+        elif total_wins > 0:
+            pf = float("inf")
+        else:
+            pf = 0.0
+        per_sym[symbol] = {
+            "num_trades": len(pnls),
+            "win_rate": len(wins) / len(pnls),
+            "profit_factor": pf,
+            "net_pnl": sum(pnls),
+        }
+    return per_sym
+
+
 # ======================= BACKTEST WRAPPER WITH TIMEOUT =======================
 
 def run_backtest_with_timeout(
@@ -369,15 +419,28 @@ class ResearchLoop:
         self.exploit_scale, self.explore_scale = self._load_mutation_bounds()
         
     def _load_champion_score(self) -> float:
-        """Load the current champion's composite score."""
+        """Load the current champion's composite score.
+
+        Returns composite_score when present (primary).  Falls back to
+        portfolio_sharpe (added in TR-1) for pre-TR-1 champion files, then to
+        1.0 when neither field exists.
+        """
         champion_file = self.output_dir / "current_champion.json"
         if champion_file.exists():
             try:
                 with open(champion_file) as f:
                     data = json.load(f)
-                    return data.get("composite_score", 1.0)  # Default to 1.0 if no score
+                return (
+                    data.get("composite_score")
+                    or data.get("portfolio_sharpe")
+                    or 1.0
+                )
             except Exception:
-                pass
+                _logger.error(
+                    "Failed to load champion score from %s — using default 1.0",
+                    champion_file,
+                    exc_info=True,
+                )
         return 1.0  # Default baseline
 
     def _load_champion_params(self) -> Optional[Dict]:
@@ -1507,6 +1570,22 @@ class ResearchLoop:
                 result, weights=variant.get("changes", {}).get("weights")
             )
             result["elapsed_seconds"] = elapsed
+
+            # Compute per-symbol sub-scores from the combined trades list (TR-1).
+            # These are for analysis/logging only — scoring uses the portfolio-level
+            # Sharpe from the combined equity curve, not any per-symbol value.
+            per_sym = _compute_per_symbol_scores(result.get("trades", []))
+            result["per_symbol_scores"] = per_sym
+            if per_sym:
+                scores_str = {
+                    s: (
+                        f"pf={v['profit_factor']:.2f} "
+                        f"wr={v['win_rate']:.0%} "
+                        f"pnl={v['net_pnl']:.2f}"
+                    )
+                    for s, v in per_sym.items()
+                }
+                _logger.info(f"Per-symbol scores [{family}]: {scores_str}")
         else:
             result["status"] = "crash"
             result["elapsed_seconds"] = elapsed
@@ -1736,6 +1815,10 @@ class ResearchLoop:
             "version": f"v{self.session_id}-promoted",
             "strategy": result.get("strategy"),
             "params": result.get("variant_config", {}).get("changes", {}),
+            # portfolio_sharpe is the primary sort/promote field (TR-1):
+            # the Sharpe ratio computed from the combined portfolio equity curve.
+            "portfolio_sharpe": result.get("sharpe"),
+            # "sharpe" retained for backward compatibility with pre-TR-1 tooling.
             "sharpe": result.get("sharpe"),
             "max_drawdown": result.get("max_drawdown"),
             "win_rate": result.get("win_rate"),
@@ -1746,6 +1829,9 @@ class ResearchLoop:
                 max_drawdown_pct=result.get("max_drawdown", 0.0),
                 profit_factor=result.get("profit_factor", 0.0),
             ),
+            # per_symbol_scores: analysis breakdown from _compute_per_symbol_scores (TR-1).
+            # Empty dict for champions promoted from the single-stock path (run()).
+            "per_symbol_scores": result.get("per_symbol_scores", {}),
             "run_id": result.get("run_id"),
             "last_updated": datetime.now().isoformat()
         }
