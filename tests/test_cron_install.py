@@ -148,29 +148,6 @@ SCRIPT_PATH = Path("/home/michaelwicker/Documents/Waldo/WaldoTrader/run_loop_cro
     reason="run_loop_cron.sh not found in repo root",
 )
 class TestCronWrapperLockFile:
-    def test_skips_when_lock_present(self, tmp_path):
-        """Script exits 0 (skip) when lock file is present; does not run the loop."""
-        lock_file = tmp_path / "waldo_trader_loop.lock"
-        log_file = tmp_path / f"cron_loop_skip.log"
-        lock_file.touch()
-
-        result = subprocess.run(
-            ["bash", str(SCRIPT_PATH)],
-            capture_output=True,
-            text=True,
-            env={
-                **os.environ,
-                # Override lock and log paths via env so we don't touch /tmp
-                "LOCK_FILE": str(lock_file),
-                # Point REPO_DIR at tmp_path so the script doesn't need the real one
-                # We patch via a wrapper approach below
-            },
-            cwd=str(tmp_path),
-        )
-        # Script sources LOCK_FILE from its own variables, so we inject via
-        # a tiny wrapper script that overrides the variable.
-        pass  # See test_skips_via_wrapper below
-
     def test_skips_via_wrapper(self, tmp_path):
         """
         Inject a custom LOCK_FILE path so the test is hermetic (no /tmp side effects).
