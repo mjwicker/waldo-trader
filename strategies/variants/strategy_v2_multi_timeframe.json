@@ -1,0 +1,12 @@
+{
+  "name": "v2_multi_timeframe",
+  "strategy": "mean_reversion",
+  "changes": {
+    "multi_timeframe": true,
+    "timeframes": [
+      "daily",
+      "4h"
+    ]
+  },
+  "description": "Multi-timeframe alignment"
+}

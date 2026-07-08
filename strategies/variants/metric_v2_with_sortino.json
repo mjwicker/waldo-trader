@@ -1,0 +1,14 @@
+{
+  "name": "v2_with_sortino",
+  "strategy": "mean_reversion",
+  "changes": {
+    "weights": {
+      "sharpe": 0.2,
+      "profit_factor": 0.2,
+      "win_rate": 0.15,
+      "drawdown_penalty": 0.35,
+      "sortino": 0.1
+    }
+  },
+  "description": "Add Sortino ratio component"
+}

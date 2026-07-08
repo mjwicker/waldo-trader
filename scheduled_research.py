@@ -12,20 +12,45 @@ Cron example (run daily at 9 AM):
   0 9 * * * cd ~/Documents/Waldo/WaldoInc/Research/ai-trading-sandbox && python scheduled_research.py >> logs/scheduled.log 2>&1
 """
 
+import subprocess
 import sys
 import json
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, Any
 
 # Import all components
 from state_reader import generate_state_summary, save_state_summary
 from coding_agent import CodingAgent
 from experiment_runner import run_all_experiments_parallel
-from research_director import ResearchDirector
 
 LOGS_DIR = Path("logs")
 LOGS_DIR.mkdir(exist_ok=True, parents=True)
+
+_REPO = Path(__file__).resolve().parent
+
+
+def _refresh_command_center(log_fn=None) -> None:
+    """Run Command Center indexer to update state.json after research cycle."""
+    indexer = _REPO.parent / "waldo-command-center" / "indexer.py"
+    if not indexer.exists():
+        if log_fn:
+            log_fn(f"[WARN] Command Center indexer not found at {indexer} — skipping")
+        return
+    try:
+        result = subprocess.run(
+            [sys.executable, str(indexer)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode == 0:
+            if log_fn:
+                log_fn("✓ Command Center state.json refreshed.")
+        else:
+            if log_fn:
+                log_fn(f"[WARN] indexer exited {result.returncode}: {result.stderr[:200]}")
+    except Exception as e:
+        if log_fn:
+            log_fn(f"[WARN] Command Center indexer failed (non-fatal): {e}")
+
 
 def log(message: str):
     """Log message with timestamp."""
@@ -107,20 +132,17 @@ def main():
             best = experiment_summary["best_performer"]
             log(f"  Best: {best['experiment_id']} | Score: {best['composite_score']:.3f}")
         
-        # Phase 5: Rebalancer (Research Director)
-        log("\n[PHASE 5] Rebalancer - Promoting Winners")
-        director = ResearchDirector()
-        director._run_rebalancer()
-        
+        # Phase 5: Rebalancer (Research Director) — retired
+        log("\n[PHASE 5] Rebalancer - retired")
+        log("  rebalancer phase retired — promotion handled by research_loop.py")
+        log("  (ResearchDirector._run_rebalancer() used a stale Champion schema and stub")
+        log("   placeholder scoring; real champion promotion happens in research_loop.py)")
+
         cycle_summary["phases"].append({
             "phase": "rebalancer",
-            "status": "completed",
-            "new_champion": director.champion.version,
-            "new_champion_score": director.champion.composite_score
+            "status": "retired",
+            "notes": "rebalancer phase retired — promotion handled by research_loop.py"
         })
-        
-        log(f"✓ Rebalancer complete. New champion: {director.champion.version}")
-        log(f"  New champion score: {director.champion.composite_score:.3f}")
         
         # Final summary
         cycle_summary["end_time"] = datetime.now().isoformat()
@@ -136,7 +158,9 @@ def main():
         log("=" * 80)
         log(f"Cycle ID: {cycle_summary['cycle_id']}")
         log(f"Summary saved: {summary_file}")
-        
+
+        _refresh_command_center(log)
+
         return 0
     
     except Exception as e:

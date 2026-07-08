@@ -1,0 +1,9 @@
+{
+  "name": "v1_rsi_25",
+  "strategy": "mean_reversion",
+  "changes": {
+    "rsi_oversold": 25,
+    "take_profit": 0.1
+  },
+  "description": "RSI oversold 25, take-profit 10%"
+}

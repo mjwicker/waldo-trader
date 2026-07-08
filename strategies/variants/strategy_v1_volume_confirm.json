@@ -1,0 +1,9 @@
+{
+  "name": "v1_volume_confirm",
+  "strategy": "mean_reversion",
+  "changes": {
+    "volume_confirmation": true,
+    "min_volume_ratio": 1.5
+  },
+  "description": "Add volume confirmation to signals"
+}
