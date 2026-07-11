@@ -1139,14 +1139,20 @@ class ResearchLoop:
         else:
             return obj
     
+    # Hard sanity bound — trade counts above this are always a signal-generation
+    # bug, not normal strategy behaviour.  Checked BEFORE the dynamic threshold
+    # and never skipped (even on the first run) so parameter explosions like the
+    # 829-trade incident (2026-05-01) fail fast instead of silently producing
+    # -100% returns that are only found during post-analysis.
+    _HARD_SANITY_TRADE_BOUND = 200
+
     def _validate_trade_count(self, result: Dict) -> str:
         """
         Validate trade count is within acceptable bounds.
 
-        Checks if num_trades exceeds the dynamically computed threshold.
-        Skips validation only on the very first run (when no completed runs
-        have been recorded yet), to allow natural discovery of what trade
-        counts are reasonable for the strategy in isolation.
+        Checks if num_trades exceeds the hard sanity bound (always enforced)
+        or the dynamically computed threshold (skipped on the very first run
+        to allow natural discovery).
 
         Args:
             result: Backtest result dict with num_trades field.
@@ -1155,16 +1161,27 @@ class ResearchLoop:
             str: Either empty string (pass) or error message (fail).
 
         Raises:
-            AssertionError: If trade count exceeds threshold.
+            AssertionError: If trade count exceeds the hard sanity bound or
+                            the dynamically computed threshold.
         """
         num_trades = result.get("num_trades", 0)
 
+        # ── Hard sanity bound — always enforced ──────────────────────
+        if num_trades > self._HARD_SANITY_TRADE_BOUND:
+            error_msg = (
+                f"Trade count {num_trades} exceeds hard sanity bound "
+                f"({self._HARD_SANITY_TRADE_BOUND}).  This indicates a "
+                f"signal-generation bug — check parameter explosion.  "
+                f"Run ID: {result.get('run_id', 'unknown')}"
+            )
+            raise AssertionError(error_msg)
+
         # Check if we have ANY completed runs recorded yet
-        # (skip validation only on very first run, before any history exists)
+        # (skip dynamic threshold only on very first run, before any history exists)
         trade_count_values = self._extract_trade_counts_from_json()
         if len(trade_count_values) == 0:
-            # First-ever run: skip validation to allow backtest to complete
-            # and establish a baseline for future runs
+            # First-ever run: skip dynamic validation to allow backtest to
+            # complete and establish a baseline for future runs
             return ""
 
         if num_trades > self.trade_count_threshold:

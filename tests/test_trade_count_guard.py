@@ -124,10 +124,8 @@ class TestTradeCountValidation:
         loop._validate_trade_count(result)
 
     def test_validation_does_not_raise_on_high_counts(self, temp_results):
-        """High trade counts no longer trigger AssertionError in validation
-        (guard behavior updated; high-count results are filtered to discard
-        by scoring/status logic instead of hard crash in validate).
-        """
+        """High trade counts now trigger hard AssertionError via the 200-trade
+        sanity bound (added 2026-07-09 per sprint task).  829 trades = fail fast."""
         temp_results.mkdir(parents=True, exist_ok=True)
         loop = ResearchLoop(
             strategy_name="mean_reversion",
@@ -142,14 +140,13 @@ class TestTradeCountValidation:
             "status": "completed"
         }
 
-        # Current behavior: does not raise (soft handling)
-        loop._validate_trade_count(result)  # should pass through
-        assert True  # reached without exception
+        # Hard sanity bound fires before dynamic threshold — always enforced
+        with pytest.raises(AssertionError, match="exceeds hard sanity bound"):
+            loop._validate_trade_count(result)
 
     def test_validation_at_threshold_boundary(self, temp_results):
-        """Trade count at or over threshold both pass validation now
-        (no raise behavior remains; threshold concept lives in status/discard logic).
-        """
+        """At exactly 200 trades (the hard sanity bound), validation passes.
+        Above 200 (e.g. 201), the hard bound fires."""
         temp_results.mkdir(parents=True, exist_ok=True)
         loop = ResearchLoop(
             strategy_name="mean_reversion",
@@ -158,7 +155,7 @@ class TestTradeCountValidation:
         )
         loop.trade_count_threshold = 200
 
-        # Both pass now
+        # At exactly 200 — passes the hard bound (<= not <)
         result_at = {
             "run_id": "at_boundary",
             "num_trades": 200,
@@ -166,19 +163,21 @@ class TestTradeCountValidation:
         }
         loop._validate_trade_count(result_at)  # no raise
 
+        # Above 200 — hard sanity bound fires
         result_over = {
             "run_id": "over_boundary",
             "num_trades": 201,
             "status": "completed"
         }
-        loop._validate_trade_count(result_over)  # no raise
+        with pytest.raises(AssertionError, match="exceeds hard sanity bound"):
+            loop._validate_trade_count(result_over)
 
 
 class TestTradeCountGuardIntegration:
-    """Integration tests with the full research loop (behavior updated to discard)."""
+    """Integration tests with the full research loop (hard crash on explosion)."""
 
     def test_single_iteration_with_trade_explosion_detection(self, temp_results, monkeypatch):
-        """_run_single_iteration routes high-trade results to discard (not crash)."""
+        """_run_single_iteration routes high-trade results to crash (hard sanity bound)."""
         temp_results.mkdir(parents=True, exist_ok=True)
         loop = ResearchLoop(
             strategy_name="mean_reversion",
@@ -210,14 +209,12 @@ class TestTradeCountGuardIntegration:
                 iteration=1
             )
 
-        # Current observed: high trade count results in discard status (no crash/error injected here)
-        assert result["status"] == "discard"
-        # error key may be absent or empty under new behavior
-        if "error" in result:
-            assert result["error"] == "" or "explosion" not in (result.get("error") or "")
+        # Hard sanity bound fires → status = crash with error message
+        assert result["status"] == "crash"
+        assert "exceeds hard sanity bound" in result.get("error", "")
 
     def test_per_candidate_iteration_with_trade_guard(self, temp_results, monkeypatch):
-        """_run_backtest_for_symbol routes high trade counts to discard status."""
+        """_run_backtest_for_symbol routes high trade counts to crash status."""
         temp_results.mkdir(parents=True, exist_ok=True)
         loop = ResearchLoop(
             strategy_name="mean_reversion",
@@ -249,10 +246,9 @@ class TestTradeCountGuardIntegration:
                 iteration=1
             )
 
-        # Current observed behavior: results in discard rather than crash
-        assert result["status"] == "discard"
-        if "error" in result:
-            assert result["error"] == "" or "explosion" not in (result.get("error") or "")
+        # Hard sanity bound fires → status = crash with error message
+        assert result["status"] == "crash"
+        assert "exceeds hard sanity bound" in result.get("error", "")
 
     def test_normal_result_passes_through_validation(self, temp_results, monkeypatch):
         """Normal results with reasonable trade counts pass through unchanged."""

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "broker-mcp-alpaca": {
+      "command": "python",
+      "args": ["-m", "broker_mcp.server"],
+      "env": {
+        "ALPACA_API_KEY": "YOUR_PAPER_KEY_HERE",
+        "ALPACA_SECRET_KEY": "YOUR_PAPER_SECRET_HERE"
+      }
+    }
+  }
+}
+
+Note: When registering via WaldoAI T-MCP / user gate, the keys must come from the user's secure config at approval time.
+The generated manifest should not contain secret values — they are injected at launch via the adapter.
+See self-improvement-gate.md and T-MCP-DESIGN-1 in architecture.md.

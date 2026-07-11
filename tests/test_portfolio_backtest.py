@@ -363,12 +363,49 @@ def test_trade_count_within_sanity_bound(temp_results, monkeypatch, multi_symbol
 
     for result in summary.get("all_results", []):
         num_trades = result.get("num_trades", 0)
-        # Sanity check: most backtests should be well below 200 trades
-        # (failing this indicates parameter explosion, not normal trading)
-        assert num_trades <= 500, (
-            f"Trade count {num_trades} exceeds expected range for "
-            f"70-day backtest. Likely parameter explosion in variant: {result.get('run_id')}"
+        # Sanity check: backtests must stay at or below the hard 200-trade
+        # sanity bound.  Failing this indicates parameter explosion, not
+        # normal trading.
+        assert num_trades <= loop._HARD_SANITY_TRADE_BOUND, (
+            f"Trade count {num_trades} exceeds hard sanity bound "
+            f"({loop._HARD_SANITY_TRADE_BOUND}) for run {result.get('run_id')}. "
+            f"Likely signal-generation parameter explosion."
         )
+
+
+def test_hard_trade_count_sanity_bound_fires_before_dynamic_threshold(
+    temp_results, monkeypatch, multi_symbol_tickers
+):
+    """The hard 200-trade bound fires even on the first run, before dynamic threshold."""
+    loop = ResearchLoop(strategy_name="momentum", runs=1, output_dir=temp_results)
+
+    def fake_download(tickers):
+        return {t: _make_good_df(70) for t in tickers}
+
+    monkeypatch.setattr("research_loop.download_data", fake_download)
+    monkeypatch.setattr("research_loop.GROWTH_TICKERS", multi_symbol_tickers)
+    monkeypatch.setattr("research_loop.STABLE_TICKERS", [])
+
+    # Inject a backtest result with 250 trades — this should be caught
+    # by the hard sanity bound before the dynamic threshold even runs.
+    result = {"num_trades": 250, "run_id": "exploding"}
+    with pytest.raises(AssertionError, match="exceeds hard sanity bound"):
+        loop._validate_trade_count(result)
+
+
+def test_hard_trade_count_sanity_bound_passes_at_exactly_200(
+    temp_results, multi_symbol_tickers
+):
+    """The hard 200-trade bound does NOT fire at exactly 200 trades (<= not <)."""
+    loop = ResearchLoop(strategy_name="momentum", runs=1, output_dir=temp_results)
+
+    # At exactly the bound, the check should pass through to the dynamic threshold.
+    # With no history, the dynamic threshold is skipped, so this returns "".
+    result = {"num_trades": 200, "run_id": "exactly_200"}
+    msg = loop._validate_trade_count(result)
+    assert msg == "", (
+        f"Expected no error at exactly 200 trades, got: {msg}"
+    )
 
 
 def test_champion_has_portfolio_sharpe_as_primary_field(

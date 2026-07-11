@@ -1,7 +1,7 @@
 alpaca-py>=0.40.0
 pandas
 numpy
-pandas-ta
+pandas-ta-classic>=0.6.52
 vectorbt
 yfinance
 rich
