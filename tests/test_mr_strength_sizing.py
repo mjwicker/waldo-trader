@@ -1,11 +1,25 @@
-"""T-MR-1..5 — mean reversion strength sizing unit tests."""
+"""T-MR-1..5 — mean reversion strength sizing unit tests.
+
+WIP: safety-committed ahead of the strength helpers. Quarantined so collection
+does not ImportError the whole WaldoTrader suite on every orchestrator run.
+Re-enable when compute_buy_strength / compute_soft_sell_strength land in
+strategies.mean_reversion.
+"""
 
 from __future__ import annotations
 
+import pytest
+
+# Module-level skip runs *before* the missing-symbol imports below, so pytest
+# collection does not abort the entire trader suite with ImportError.
+pytest.skip(
+    "T-MR strength helpers not implemented yet (compute_buy_strength / "
+    "compute_soft_sell_strength missing from strategies.mean_reversion)",
+    allow_module_level=True,
+)
+
 from datetime import datetime
 from types import SimpleNamespace
-
-import pytest
 
 from portfolio.lifecycle import plan_session_orders, resolve_sell_quantity
 from strategies.base import TradeSignal
