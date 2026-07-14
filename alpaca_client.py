@@ -191,6 +191,78 @@ class AlpacaPaperClient:
             logger.error("Alpaca API call failed: is_fractionable", exc_info=True)
             return False
 
+    def get_portfolio_history(self, period: str = "all", timeframe: str = "1D") -> list[dict]:
+        """Fetch portfolio equity history from Alpaca.
+
+        Returns a list of {"date": "YYYY-MM-DD", "value": float} dicts,
+        one per bar in the requested period/timeframe.  Drops null-equity
+        bars that Alpaca emits for pre-funding timestamps.
+        """
+        if not self.client:
+            return []
+
+        try:
+            from alpaca.trading.requests import GetPortfolioHistoryRequest
+            from datetime import timezone
+
+            req = GetPortfolioHistoryRequest(period=period, timeframe=timeframe)
+            history = self.client.get_portfolio_history(req)
+            result = []
+            for ts, eq in zip(history.timestamp, history.equity):
+                if eq is None:
+                    continue
+                date_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                result.append({"date": date_str, "value": round(float(eq), 2)})
+            return result
+        except Exception as e:
+            console.print(f"[yellow]Could not fetch portfolio history: {e}[/yellow]")
+            logger.error("Alpaca API call failed: get_portfolio_history", exc_info=True)
+            return []
+
+    def get_market_bars(self, symbol: str, timeframe: str = "1D", limit: int = 100) -> list[dict]:
+        """Fetch historical price bars for a symbol.
+
+        Returns a list of {"date": "YYYY-MM-DD", "open": float, "high": float,
+        "low": float, "close": float, "volume": int} dicts.
+        """
+        if not self.client:
+            return []
+
+        try:
+            from alpaca.data.requests import StockBarsRequest
+            from alpaca.data.enums import Adjustment
+            from alpaca.data.timeframe import TimeFrame
+            from datetime import timezone
+
+            tf_map = {
+                "1D": TimeFrame.Day,
+                "1H": TimeFrame.Hour,
+                "15Min": TimeFrame(15, "min"),
+            }
+            tf = tf_map.get(timeframe, TimeFrame.Day)
+            req = StockBarsRequest(
+                symbol_or_symbols=[symbol],
+                timeframe=tf,
+                limit=limit,
+                adjustment=Adjustment.ALL,
+            )
+            bars = self.client.get_stock_bars(req)
+            result = []
+            for bar in bars.get(symbol, []):
+                result.append({
+                    "date": bar.timestamp.strftime("%Y-%m-%d"),
+                    "open": round(float(bar.open), 2),
+                    "high": round(float(bar.high), 2),
+                    "low": round(float(bar.low), 2),
+                    "close": round(float(bar.close), 2),
+                    "volume": int(bar.volume),
+                })
+            return result
+        except Exception as e:
+            console.print(f"[yellow]Could not fetch market bars for {symbol}: {e}[/yellow]")
+            logger.error("Alpaca API call failed: get_market_bars", exc_info=True)
+            return []
+
     def get_status(self):
         """Return full dashboard info."""
         account = self.get_account()
