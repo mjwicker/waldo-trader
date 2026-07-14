@@ -32,70 +32,167 @@ VARIANTS_DIR = Path("strategies/variants")
 RESULTS_DIR = Path("results")
 RESULTS_DIR.mkdir(exist_ok=True, parents=True)
 
+# Same order of magnitude as portfolio_/champion Sharpes (~0.5–3). Values above
+# this almost always mean a unit/stub bug (e.g. the old linear equity curve).
+SHARPE_UNIT_SANITY_BOUND = 20.0
+
+
+def _market_data_to_historical(market_data: Dict) -> Dict[str, Dict]:
+    """Convert download_data DataFrames to Backtester historical_data shape."""
+    historical_data: Dict[str, Dict] = {}
+    for symbol, df in market_data.items():
+        if df is None or getattr(df, "empty", False):
+            continue
+        close_col = "Close" if "Close" in df.columns else "Adj Close"
+        if close_col not in df.columns:
+            continue
+        historical_data[symbol] = {
+            "prices": df[close_col].tolist(),
+            "volumes": df["Volume"].tolist() if "Volume" in df.columns else [],
+            "timestamps": df.index.tolist(),
+        }
+    return historical_data
+
+
+def _strategy_from_variant(variant_config: Dict) -> Any:
+    """Build a Momentum or MeanReversion strategy from a variant config."""
+    strategy_name = variant_config.get("strategy", "mean_reversion")
+    changes = variant_config.get("changes", {}) or {}
+
+    if strategy_name == "momentum":
+        base_config = {
+            "fast_ma": 10,
+            "slow_ma": 30,
+            "momentum_period": 20,
+            "min_momentum": 1.0,
+            "stop_loss_percent": 5.0,
+        }
+        base_config.update(changes)
+        return MomentumStrategy(base_config)
+
+    base_config = {
+        "rsi_period": 14,
+        "rsi_oversold": 30,
+        "rsi_overbought": 70,
+        "bb_length": 20,
+        "bb_std": 2.0,
+        "macd_fast": 12,
+        "macd_slow": 26,
+        "macd_signal": 9,
+        "stop_loss_percent": 5.0,
+        "take_profit_percent": 8.0,
+    }
+    base_config.update(changes)
+    return MeanReversionStrategy(base_config)
+
+
+def _tag_unit_error(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Tag impossible Sharpe scale so audit tools can exclude the row."""
+    sharpe = float(result.get("sharpe", 0) or 0)
+    if abs(sharpe) > SHARPE_UNIT_SANITY_BOUND:
+        result["status"] = "UNIT_ERROR"
+        result["status_reason"] = (
+            f"sharpe={sharpe:.1f} exceeds sanity bound "
+            f"{SHARPE_UNIT_SANITY_BOUND} (unit/stub bug)"
+        )
+        print(
+            f"  [WARN] UNIT_ERROR: {result.get('experiment_id', '?')} "
+            f"{result['status_reason']}"
+        )
+    return result
+
+
 def run_single_experiment(variant_config: Dict, market_data: Dict, experiment_id: str) -> Dict[str, Any]:
-    """Run a single backtest experiment."""
+    """Run a single experiment via real Backtester (portfolio-scale Sharpe).
+
+    Previously this path fabricated a smooth linear equity curve and ran
+    calculate_metrics on it, producing Sharpe ~500–1300 (near-zero return
+    variance × √252). Portfolio/champion paths use Backtester and report
+    ~0.5–1.5. This now shares the Backtester path so units match.
+    """
     print(f"  → Running {experiment_id}")
-    
-    # This is a simplified backtest implementation
-    # Real version would use the actual strategy code with variant parameters
-    
-    changes = variant_config.get("changes", {})
-    
-    # Simulate equity curve based on variant type
-    if "rsi_oversold" in changes:
-        # Lower RSI threshold -> more conservative
-        total_return = 0.06 + (25 - changes["rsi_oversold"]) * 0.001
-        sharpe = 1.0 + (25 - changes["rsi_oversold"]) * 0.02
-    elif "fast_ma" in changes:
-        # Faster MA -> more active but more volatile
-        total_return = 0.09 - (50 - changes["fast_ma"]) * 0.0005
-        sharpe = 0.9 + (50 - changes["fast_ma"]) * 0.01
-    elif "weights" in changes:
-        # Stronger drawdown penalty -> more conservative
-        drawdown_weight = changes["weights"].get("drawdown_penalty", 0.4)
-        total_return = 0.07 - (drawdown_weight - 0.4) * 0.1
-        sharpe = 1.1 - (drawdown_weight - 0.4) * 0.5
-    else:
-        # Default
-        total_return = 0.08
-        sharpe = 1.2
-    
-    # Add some randomness for realism
-    import random
-    total_return += random.uniform(-0.02, 0.02)
-    sharpe += random.uniform(-0.1, 0.1)
-    
-    # Calculate other metrics
+
     capital = SIMULATED_CAPITAL * (1 - CHAMPION_ALLOCATION)
+    historical_data = _market_data_to_historical(market_data)
+
+    if not historical_data:
+        result = {
+            "experiment_id": experiment_id,
+            "level": str(variant_config.get("name", "unknown")).split("_")[0],
+            "timestamp": datetime.now().isoformat(),
+            "capital": capital,
+            "final_value": capital,
+            "total_return": 0.0,
+            "sharpe": 0.0,
+            "max_drawdown": 0.0,
+            "profit_factor": 0.0,
+            "win_rate": 0.0,
+            "composite_score": 0.0,
+            "status": "error",
+            "status_reason": "no market data",
+            "metadata": {
+                "variant_config": variant_config,
+                "description": variant_config.get("description", ""),
+            },
+        }
+        return result
+
+    strategy = _strategy_from_variant(variant_config)
+    backtester = Backtester(
+        strategy=strategy,
+        dry_run=True,
+        initial_capital=capital,
+    )
+    bt_result = backtester.run(historical_data)
+    metrics = bt_result.get("metrics", {}) or {}
+
+    # Backtester reports percent-scale total_return / max_drawdown / win_rate;
+    # exp_* schema historically used decimals for return (and free-form others).
+    # Keep total_return as decimal for schema continuity; leave max_drawdown /
+    # win_rate in the same units Backtester emits (percent) so they match
+    # portfolio_* artifacts written via research_loop.
+    total_return_pct = float(metrics.get("total_return", 0) or 0)
+    total_return = total_return_pct / 100.0
+    sharpe = float(metrics.get("sharpe_ratio", 0) or 0)
+    max_drawdown = float(metrics.get("max_drawdown", 0) or 0)
+    profit_factor = float(metrics.get("profit_factor", 0) or 0)
+    win_rate = float(metrics.get("win_rate", 0) or 0)
+
+    # Composite score expects the prepare.calculate_metrics shape when possible.
+    metrics_for_score = {
+        "sharpe": sharpe,
+        "max_drawdown": max_drawdown,
+        "profit_factor": profit_factor if profit_factor != float("inf") else 10.0,
+        "win_rate": win_rate / 100.0 if win_rate > 1.0 else win_rate,
+        "total_return": total_return,
+    }
+    try:
+        composite_score = float(calculate_composite_score(metrics_for_score))
+    except Exception:
+        composite_score = max(sharpe, 0.0)
+
     final_value = capital * (1 + total_return)
-    
-    equity_curve = [
-        capital * (1 + total_return * (i / 100))
-        for i in range(100)
-    ]
-    
-    metrics = calculate_metrics(pd.Series(equity_curve))
-    composite_score = calculate_composite_score(metrics)
-    
+
     result = {
         "experiment_id": experiment_id,
-        "level": variant_config.get("name", "unknown").split("_")[0],
+        "level": str(variant_config.get("name", "unknown")).split("_")[0],
         "timestamp": datetime.now().isoformat(),
         "capital": capital,
         "final_value": final_value,
         "total_return": float(total_return),
-        "sharpe": float(metrics.get("sharpe", 0)),
-        "max_drawdown": float(metrics.get("max_drawdown", 0)),
-        "profit_factor": float(metrics.get("profit_factor", 1)),
-        "win_rate": float(metrics.get("win_rate", 0.5)),
+        "sharpe": float(sharpe),
+        "max_drawdown": float(max_drawdown),
+        "profit_factor": float(profit_factor) if profit_factor != float("inf") else 999.0,
+        "win_rate": float(win_rate),
         "composite_score": float(composite_score),
+        "status": "ok",
         "metadata": {
             "variant_config": variant_config,
-            "description": variant_config.get("description", "")
-        }
+            "description": variant_config.get("description", ""),
+            "num_trades": int(metrics.get("num_trades", 0) or 0),
+        },
     }
-    
-    return result
+    return _tag_unit_error(result)
 
 def load_all_variants() -> List[Dict]:
     """Load all variant configurations."""
@@ -154,9 +251,10 @@ def run_all_experiments_parallel(max_workers: int = 4) -> Dict[str, Any]:
             except Exception as e:
                 print(f"  ✗ Failed for {variant['name']}: {e}")
     
-    # Save all results
+    # Save all results (re-apply unit guard so bad rows never land untagged)
     print(f"\nSaving {len(results)} results...")
     for result in results:
+        result = _tag_unit_error(result)
         result_file = RESULTS_DIR / f"{result['experiment_id']}.json"
         with open(result_file, 'w') as f:
             json.dump(result, f, indent=2, default=str)

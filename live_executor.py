@@ -89,6 +89,24 @@ def load_champion() -> dict | None:
 # Data conversion
 # ---------------------------------------------------------------------------
 
+def held_symbols_missing_from_universe(
+    held_symbols: list[str] | set[str] | dict,
+    growth_tickers: list[str],
+    stable_tickers: list[str],
+) -> list[str]:
+    """Return held symbols not in the screener universe (need extra download).
+
+    Used so out-of-universe positions (orphans) still get market data and
+    exit evaluation instead of being log-only skipped.
+    """
+    if isinstance(held_symbols, dict):
+        held = list(held_symbols.keys())
+    else:
+        held = list(held_symbols)
+    screened = set(growth_tickers) | set(stable_tickers)
+    return sorted(s for s in held if s not in screened)
+
+
 def dataframe_to_strategy_format(market_data: dict) -> dict:
     """Convert {symbol: DataFrame} → {symbol: {prices, volumes, bar_time}}."""
     result = {}
@@ -198,35 +216,15 @@ def main() -> int:
     print(f"Champion: {strategy_name}  score={champ_score:.4f}  sharpe={champ_sharpe:.3f}")
     print(f"Params:   {params}\n")
 
-    # ── 3. Download / refresh market data ───────────────────────────────
-    print("Loading market data...")
-    growth_tickers, stable_tickers = load_screened_tickers()
-    raw_data: dict = {}
-    raw_data.update(download_data(growth_tickers))
-    raw_data.update(download_data(stable_tickers))
-    print(f"  Loaded {len(raw_data)} symbols\n")
-
-    # ── 4. Regime classification ─────────────────────────────────────────
-    print("Classifying regimes...")
-    regimes = classify_candidates(raw_data)
-    momentum_data: dict = {}
-    mean_rev_data: dict = {}
-    for symbol, df in raw_data.items():
-        regime = regimes.get(symbol, "ranging")
-        family = strategy_family_for_regime(regime)
-        if family == "momentum":
-            momentum_data[symbol] = df
-        else:
-            mean_rev_data[symbol] = df
-    print(f"  Trending (momentum):      {sorted(momentum_data.keys())}")
-    print(f"  Ranging  (mean-reversion): {sorted(mean_rev_data.keys())}\n")
-
-    # ── 5. Connect to Alpaca ─────────────────────────────────────────────
+    # ── 3. Connect to Alpaca first (live) so held symbols join the download ──
+    # Held positions that fell out of the screener universe must still get bars
+    # and exit evaluation (orphan policy — 2026-07-13).
     client: AlpacaPaperClient | None = None
     settled_cash = 0.0
     current_positions: dict[str, float] = {}
     market_open = True  # default for dry-run; real value set below for live
     prune_signals: list = []
+    raw_positions: list = []
 
     if not args.dry_run:
         client = AlpacaPaperClient()
@@ -271,6 +269,49 @@ def main() -> int:
         settled_cash = 100_000.0   # simulated capital for dry-run display
         print(f"Dry-run: simulating ${settled_cash:,.0f} settled cash\n")
 
+    # ── 4. Download / refresh market data (screener ∪ held symbols) ──────
+    print("Loading market data...")
+    growth_tickers, stable_tickers = load_screened_tickers()
+    held_extra = held_symbols_missing_from_universe(
+        current_positions, growth_tickers, stable_tickers
+    )
+    raw_data: dict = {}
+    raw_data.update(download_data(growth_tickers))
+    raw_data.update(download_data(stable_tickers))
+    if held_extra:
+        print(
+            f"  Re-registering {len(held_extra)} out-of-universe held "
+            f"position(s) for exit evaluation: {sorted(held_extra)}"
+        )
+        raw_data.update(download_data(held_extra))
+        for sym in held_extra:
+            if sym in raw_data:
+                print(
+                    f"[INFO] re-registered out-of-universe position {sym} "
+                    f"for exit evaluation"
+                )
+            else:
+                print(
+                    f"[WARN] Orphan position {sym}: held but no market data "
+                    f"returned — exit not evaluated."
+                )
+    print(f"  Loaded {len(raw_data)} symbols\n")
+
+    # ── 5. Regime classification ─────────────────────────────────────────
+    print("Classifying regimes...")
+    regimes = classify_candidates(raw_data)
+    momentum_data: dict = {}
+    mean_rev_data: dict = {}
+    for symbol, df in raw_data.items():
+        regime = regimes.get(symbol, "ranging")
+        family = strategy_family_for_regime(regime)
+        if family == "momentum":
+            momentum_data[symbol] = df
+        else:
+            mean_rev_data[symbol] = df
+    print(f"  Trending (momentum):      {sorted(momentum_data.keys())}")
+    print(f"  Ranging  (mean-reversion): {sorted(mean_rev_data.keys())}\n")
+
     # ── 6. Generate signals (champion family for entries; both for exits) ──────────
     # Champion params drive the champion family (entries + intra-family exits).
     # The off-family strategy runs with default params to evaluate any sell signals
@@ -293,11 +334,14 @@ def main() -> int:
     champ_strategy.current_positions = {s: q for s, q in current_positions.items()
                                          if s in champ_data}
 
-    # Warn about positions that fell out of both families — exit can't be evaluated
+    # Remaining orphans = held but still no bars after re-registration attempt
     orphans = [s for s in current_positions
                if s not in champ_data and s not in off_data]
     for sym in orphans:
-        print(f"[WARN] Orphan position {sym}: not in any family dataset, exit not evaluated.")
+        print(
+            f"[WARN] Orphan position {sym}: not in any family dataset after "
+            f"re-registration, exit not evaluated."
+        )
 
     # Champion-family signals (entries + exits within that family)
     champ_signals: list = (
@@ -315,7 +359,6 @@ def main() -> int:
         off_sell_signals = [s for s in raw_off if s.action == "sell"]
         if off_sell_signals:
             print(f"  Off-family exits: {[s.symbol for s in off_sell_signals]}")
-
     # Entries: champion family only. Exits: both families + risk prune.
     # Prune signals lead so they take priority; dedup by symbol drops later duplicates.
     buy_signals  = [s for s in champ_signals if s.action == "buy"]
