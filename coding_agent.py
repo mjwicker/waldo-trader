@@ -14,11 +14,38 @@ INSTRUCTIONS_DIR = Path("research_instructions")
 STRATEGIES_DIR = Path("strategies")
 VARIANTS_DIR = Path("strategies/variants")
 
+# Default family for coding-agent templates (mean_reversion levels 1–5).
+# Momentum variants are hand-authored under strategies/variants/momentum_*.json.
+_DEFAULT_STRATEGY = "mean_reversion"
+
+
+def write_variant_json(path: Path, config: Dict[str, Any]) -> None:
+    """Write a variant JSON, requiring an explicit strategy field.
+
+    Refuses to write ambiguous files that research_loop._load_variants would
+    skip (missing strategy). Callers must set strategy before writing.
+    """
+    if not config.get("strategy"):
+        raise ValueError(
+            f"Refusing to write {path.name}: variant config must include a "
+            f"non-empty 'strategy' field (got keys: {list(config.keys())})"
+        )
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with open(path, "w") as f:
+        json.dump(config, f, indent=2)
+
+
 class CodingAgent:
     def __init__(self, use_pro_model: bool = False):
         self.use_pro_model = use_pro_model
         self.implemented_variants = []
         VARIANTS_DIR.mkdir(exist_ok=True, parents=True)
+
+    def _write_variant(self, path: Path, config: Dict[str, Any]) -> None:
+        """Ensure strategy is set, then write via write_variant_json."""
+        if "strategy" not in config:
+            config = {**config, "strategy": _DEFAULT_STRATEGY}
+        write_variant_json(path, config)
 
     def read_instruction_files(self) -> Dict[str, str]:
         """Read all instruction files from research_instructions/."""
@@ -49,8 +76,9 @@ class CodingAgent:
             },
             {
                 "name": "v2_ma_fast",
+                "strategy": "momentum",
                 "changes": {"fast_ma": 20, "slow_ma": 100},
-                "description": "Fast MA crossover (20/100)"
+                "description": "Fast MA crossover (20/100) — momentum family"
             },
             {
                 "name": "v3_volatility_adj",
@@ -62,8 +90,7 @@ class CodingAgent:
         results = []
         for config in variant_configs:
             variant_path = VARIANTS_DIR / f"parameter_{config['name']}.json"
-            with open(variant_path, 'w') as f:
-                json.dump(config, f, indent=2)
+            self._write_variant(variant_path, config)
             
             results.append({
                 "variant": config['name'],
@@ -94,8 +121,7 @@ class CodingAgent:
         results = []
         for config in variant_configs:
             variant_path = VARIANTS_DIR / f"strategy_{config['name']}.json"
-            with open(variant_path, 'w') as f:
-                json.dump(config, f, indent=2)
+            self._write_variant(variant_path, config)
             
             results.append({
                 "variant": config['name'],
@@ -121,8 +147,7 @@ class CodingAgent:
         results = []
         for config in variant_configs:
             variant_path = VARIANTS_DIR / f"allocation_{config['name']}.json"
-            with open(variant_path, 'w') as f:
-                json.dump(config, f, indent=2)
+            self._write_variant(variant_path, config)
             
             results.append({
                 "variant": config['name'],
@@ -157,8 +182,7 @@ class CodingAgent:
         results = []
         for config in variant_configs:
             variant_path = VARIANTS_DIR / f"metric_{config['name']}.json"
-            with open(variant_path, 'w') as f:
-                json.dump(config, f, indent=2)
+            self._write_variant(variant_path, config)
             
             results.append({
                 "variant": config['name'],
@@ -184,8 +208,7 @@ class CodingAgent:
         results = []
         for config in variant_configs:
             variant_path = VARIANTS_DIR / f"research_{config['name']}.json"
-            with open(variant_path, 'w') as f:
-                json.dump(config, f, indent=2)
+            self._write_variant(variant_path, config)
             
             results.append({
                 "variant": config['name'],

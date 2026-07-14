@@ -341,11 +341,12 @@ def test_empty_variant_load_does_not_trigger_grid_fallback(
     # variants whose keys don't exist in _RECOGNIZED_KEYS['mean_reversion']).
     # Note: focus_strategy and min_improvement are recognized meta-params (TR-F6)
     # and would NOT be filtered out — intentionally excluded from this list.
+    # weights is recognized (composite-score metric variants) — do not use it here.
     unrecognized_variants = [
         {"name": "alloc1", "strategy": "mean_reversion",
          "changes": {"portfolio_rebalance_freq": "weekly", "sector_weights": 0.5}},
         {"name": "metric1", "strategy": "mean_reversion",
-         "changes": {"weights": {"sharpe": 0.6, "drawdown_penalty": 0.4}}},
+         "changes": {"composite_score_mode": "legacy", "drawdown_weight_legacy": 0.4}},
         {"name": "future1", "strategy": "mean_reversion",
          "changes": {"future_unrecognized_key": "value", "another_future_key": 99}},
         {"name": "param1", "strategy": "mean_reversion",
@@ -920,3 +921,85 @@ def test_focus_strategy_and_min_improvement_integration(temp_results):
         # Fallback to defaults if variant not present
         assert meta_params["focus_strategy"] == "all"
         assert meta_params["min_improvement"] == 0.0
+
+
+# ── Standing hygiene: on-disk variants must remain loadable ───────────────────
+
+def test_all_on_disk_variants_have_strategy_and_recognized_keys():
+    """Every strategies/variants/*.json must have strategy + ≥1 recognized key.
+
+    Standing guard so a bad file fails the suite the day it appears rather than
+    being silently skipped at load time (Michael, 2026-07-13).
+    """
+    from research_loop import _RECOGNIZED_KEYS, VARIANTS_DIR
+
+    files = sorted(VARIANTS_DIR.glob("*.json"))
+    assert files, f"No variant files found in {VARIANTS_DIR}"
+
+    errors = []
+    for path in files:
+        try:
+            data = json.loads(path.read_text())
+        except json.JSONDecodeError as exc:
+            errors.append(f"{path.name}: invalid JSON ({exc})")
+            continue
+
+        strategy = data.get("strategy")
+        if not strategy:
+            errors.append(f"{path.name}: missing non-empty 'strategy' field")
+            continue
+        if strategy not in _RECOGNIZED_KEYS:
+            errors.append(
+                f"{path.name}: strategy={strategy!r} not in _RECOGNIZED_KEYS "
+                f"({sorted(_RECOGNIZED_KEYS)})"
+            )
+            continue
+
+        changes = data.get("changes") or {}
+        recognized = _RECOGNIZED_KEYS[strategy]
+        if changes and not any(k in recognized for k in changes):
+            errors.append(
+                f"{path.name}: no recognized keys for {strategy!r} "
+                f"(got: {list(changes.keys())})"
+            )
+
+    assert not errors, "Variant hygiene failures:\n  " + "\n  ".join(errors)
+
+
+def test_write_variant_json_requires_strategy(tmp_path):
+    """write_variant_json refuses configs without a strategy field."""
+    from coding_agent import write_variant_json
+
+    path = tmp_path / "bad.json"
+    with pytest.raises(ValueError, match="strategy"):
+        write_variant_json(path, {"name": "x", "changes": {"rsi_oversold": 25}})
+    assert not path.exists()
+
+
+def test_write_variant_json_writes_with_strategy(tmp_path):
+    """write_variant_json writes when strategy is present."""
+    from coding_agent import write_variant_json
+
+    path = tmp_path / "good.json"
+    write_variant_json(
+        path,
+        {
+            "name": "x",
+            "strategy": "mean_reversion",
+            "changes": {"rsi_oversold": 25},
+        },
+    )
+    data = json.loads(path.read_text())
+    assert data["strategy"] == "mean_reversion"
+
+
+def test_coding_agent_write_injects_default_strategy(tmp_path, monkeypatch):
+    """CodingAgent._write_variant injects mean_reversion when strategy omitted."""
+    from coding_agent import CodingAgent, VARIANTS_DIR as CA_VARIANTS
+
+    monkeypatch.setattr("coding_agent.VARIANTS_DIR", tmp_path)
+    agent = CodingAgent()
+    out = tmp_path / "parameter_v1_rsi_25.json"
+    agent._write_variant(out, {"name": "v1_rsi_25", "changes": {"rsi_oversold": 25}})
+    data = json.loads(out.read_text())
+    assert data["strategy"] == "mean_reversion"

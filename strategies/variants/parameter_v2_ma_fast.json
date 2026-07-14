@@ -1,9 +1,9 @@
 {
   "name": "v2_ma_fast",
-  "strategy": "mean_reversion",
+  "strategy": "momentum",
   "changes": {
     "fast_ma": 20,
     "slow_ma": 100
   },
-  "description": "Fast MA crossover (20/100)"
+  "description": "Fast MA crossover (20/100) — momentum family"
 }

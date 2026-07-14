@@ -56,6 +56,7 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "rsi_period", "rsi_oversold", "rsi_overbought", "bb_length", "bb_std",
         "macd_fast", "macd_slow", "macd_signal",
         "stop_loss_percent", "take_profit_percent",
+        "take_profit",  # alias used by parameter_v1_rsi_25.json
         "volume_confirmation", "min_volume_ratio", "volume_window",
         # Multi-timeframe alignment (TR-F3)
         "multi_timeframe", "timeframes",
@@ -63,6 +64,8 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "position_size_adjustment",
         # Portfolio-level dynamic allocation (TR-F5)
         "dynamic_allocation", "growth_base",
+        # Composite-score weights (metric_* variants)
+        "weights",
         # Research meta-params (TR-F6): control loop behaviour, not strategy params
         "focus_strategy", "min_improvement",
     },
