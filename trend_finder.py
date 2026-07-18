@@ -229,6 +229,20 @@ def run_trend_finder() -> None:
         json.dump(payload, fh, indent=2)
     log.info("Wrote %s", _TREND_OUT)
 
+    try:
+        from logging_utils import emit_event
+        emit_event(
+            "UNIVERSE_SIZE",
+            job="trend_finder",
+            severity="INFO",
+            message=f"trend candidates top={len(top)} of {len(scored)} scored",
+            metrics={"top_n": len(top), "scored": len(scored)},
+        )
+    except Exception:
+        pass
+
 
 if __name__ == "__main__":
-    run_trend_finder()
+    from logging_utils import job_context
+    with job_context("trend_finder"):
+        run_trend_finder()

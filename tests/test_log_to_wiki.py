@@ -1,11 +1,12 @@
 """Tests for _log_to_wiki() method in ResearchLoop.
 
-Validates that backtest results are logged to Wiki/log.md in the correct format.
+Validates that backtest results are logged to the project activity log
+(logs/activity.md; path overridable via WIKI_LOG_PATH) in the correct format.
 Tests cover:
   - Log line format matches spec exactly
   - Zero completed results (should not crash)
   - Mixed success/crash statuses (should show ALERT)
-  - File write permission handling when Wiki path doesn't exist
+  - File write permission handling when log path doesn't exist
 """
 
 import json
@@ -25,10 +26,10 @@ def temp_results(tmp_path: Path):
 
 @pytest.fixture
 def temp_wiki_log(tmp_path: Path):
-    """Temporary Wiki log directory for testing."""
-    wiki_dir = tmp_path / "Wiki"
-    wiki_dir.mkdir(parents=True, exist_ok=True)
-    log_file = wiki_dir / "log.md"
+    """Temporary project activity log for testing (historical fixture name)."""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "activity.md"
     return log_file
 
 

@@ -27,11 +27,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import pandas as pd
 import numpy as np
 
-# Wiki path for cross-project audit
-WIKI_LOG_PATH = Path.home() / "Documents" / "Waldo" / "Wiki" / "log.md"
-
 # Local imports
-from logging_utils import WaldoTraderLogger  # noqa: E402
+from logging_utils import WaldoTraderLogger, ACTIVITY_LOG_PATH, emit_event  # noqa: E402
+
+# Defaults to logs/activity.md. Name kept as WIKI_LOG_PATH so existing tests can patch it.
+WIKI_LOG_PATH = ACTIVITY_LOG_PATH
 from prepare import (
     SIMULATED_CAPITAL, download_data, GROWTH_TICKERS, STABLE_TICKERS
 )
@@ -73,6 +73,9 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "fast_ma", "slow_ma", "momentum_period", "min_momentum",
         "atr_period", "volume_sma_period", "exit_cooldown_days",
         "stop_loss_percent",
+        # Trail-stop rework (RFC resolved 2026-07-17): expose the gain-retracement
+        # trail % and the partial-trim fraction to the research mutation space.
+        "trailing_stop_pct", "trim_fraction",
     },
 }
 
@@ -183,6 +186,15 @@ def _build_strategy_instance(variant_config: Dict):
             "min_momentum": changes.get("min_momentum", 1.05),
             "volume_sma_period": changes.get("volume_sma_period", 20),
             "atr_period": changes.get("atr_period", 14),
+            # stop_loss_percent was already listed in _RECOGNIZED_KEYS but never
+            # actually threaded through here — a variant's stop_loss_percent
+            # mutation silently had no effect, always falling back to
+            # MomentumStrategy's class default (8.0). Fixed alongside adding
+            # trailing_stop_pct/trim_fraction so the new params don't repeat
+            # the same silent-no-op gap (2026-07-17).
+            "stop_loss_percent": changes.get("stop_loss_percent", 8.0),
+            "trailing_stop_pct": changes.get("trailing_stop_pct", 5.0),
+            "trim_fraction": changes.get("trim_fraction", 0.4),
         }
         return MomentumStrategy(config)
     else:
@@ -1471,7 +1483,7 @@ class ResearchLoop:
         # Print structured summary for cron log hygiene
         self._print_structured_summary(summary)
 
-        # Log to Wiki/log.md for cross-project audit
+        # Log to project activity log (not Wiki/log.md — ops noise stays in-repo)
         self._log_to_wiki(summary)
 
         return summary
@@ -1822,7 +1834,7 @@ class ResearchLoop:
         # Print structured summary for cron log hygiene
         self._print_structured_summary(summary)
 
-        # Log to Wiki/log.md for cross-project audit
+        # Log to project activity log (not Wiki/log.md — ops noise stays in-repo)
         self._log_to_wiki(summary)
 
         return summary
@@ -1860,6 +1872,39 @@ class ResearchLoop:
             json.dump(champion_data, f, indent=2)
 
         print(f"Champion updated: {champion_file}")
+
+        # Ops event + sparse HMAC lifecycle seal
+        try:
+            emit_event(
+                "PROMOTE_OK",
+                job="research_loop",
+                severity="INFO",
+                message=f"champion promoted {champion_data.get('version')}",
+                champion=champion_data.get("version"),
+                run_id=champion_data.get("run_id"),
+                metrics={
+                    "strategy": champion_data.get("strategy"),
+                    "composite_score": champion_data.get("composite_score"),
+                    "sharpe": champion_data.get("sharpe"),
+                },
+            )
+        except Exception:
+            pass
+        try:
+            from security.lifecycle import try_append_lifecycle
+            try_append_lifecycle(
+                "STRATEGY_PROMOTED",
+                {
+                    "version": champion_data.get("version"),
+                    "strategy": champion_data.get("strategy"),
+                    "run_id": champion_data.get("run_id"),
+                    "composite_score": champion_data.get("composite_score"),
+                    "sharpe": champion_data.get("sharpe"),
+                },
+                job="research_loop",
+            )
+        except Exception:
+            pass
 
     def _print_structured_summary(self, summary: Dict[str, Any]):
         """
@@ -1958,8 +2003,8 @@ class ResearchLoop:
 
     def _log_to_wiki(self, summary: Dict[str, Any]):
         """
-        Prepend a summary line at the top of Wiki/log.md after sweep completes
-        (so the file reads newest-first / reverse-chronological from top to bottom).
+        Prepend a summary line to the project activity log after sweep completes
+        (logs/activity.md — newest-first). Kept name for test compatibility.
 
         Format: ## [YYYY-MM-DD] waldo-trader | backtest | sweep —
                 strategy: X, runs: N, best_sharpe: Y.YY, avg_trades: Z, status: OK/ALERT
@@ -2006,23 +2051,52 @@ class ResearchLoop:
             f"avg_trades: {avg_trades:.0f}, variants: {variants} (grid:{grid_g}), avg_elapsed: {avg_el:.1f}s, total_elapsed: {tot_el:.1f}s, status: {status}\n"
         )
 
-        # Prepend to top of Wiki/log.md (newest first)
+        # WIKI_LOG_PATH defaults to logs/activity.md; tests may patch it.
         try:
-            # Read existing content
-            existing_content = ""
-            if WIKI_LOG_PATH.exists():
-                with open(WIKI_LOG_PATH, 'r') as f:
-                    existing_content = f.read()
-
-            # Prepend new entry
-            with open(WIKI_LOG_PATH, 'w') as f:
-                f.write(log_line)
-                if existing_content:
-                    f.write(existing_content)
-
-            print(f"Logged to Wiki/log.md: {log_line.strip()}")
+            target = WIKI_LOG_PATH
+            target.parent.mkdir(parents=True, exist_ok=True)
+            existing_content = target.read_text(encoding="utf-8") if target.exists() else ""
+            target.write_text(log_line + existing_content, encoding="utf-8")
+            print(f"Logged to activity log: {log_line.strip()}")
         except Exception as e:
-            print(f"Warning: Could not write to Wiki/log.md: {e}")
+            print(f"Warning: Could not write activity log: {e}")
+
+        # Structured ops event (events.jsonl) — machine-readable twin of activity line
+        try:
+            for r in all_results:
+                st = r.get("status")
+                if st in ("crash", "timeout", "error", "degenerate"):
+                    code = {
+                        "crash": "BT_CRASH",
+                        "timeout": "BT_TIMEOUT",
+                        "degenerate": "BT_DEGENERATE",
+                        "error": "BT_CRASH",
+                    }.get(st, "BT_CRASH")
+                    emit_event(
+                        code,
+                        job="research_loop",
+                        severity="WARN",
+                        message=f"{strategy} run status={st}",
+                        run_id=r.get("run_id"),
+                        metrics={"status": st, "sharpe": r.get("sharpe"), "num_trades": r.get("num_trades")},
+                    )
+            emit_event(
+                "SWEEP_SUMMARY",
+                job="research_loop",
+                severity="WARN" if status == "ALERT" else "INFO",
+                message=log_line.strip().lstrip("# ").strip(),
+                metrics={
+                    "status": status,
+                    "strategy": strategy,
+                    "runs": num_runs,
+                    "best_sharpe": best_sharpe,
+                    "avg_trades": avg_trades,
+                    "variants": variants,
+                    "crash_count": crash_count,
+                },
+            )
+        except Exception as e:
+            print(f"Warning: Could not emit sweep event: {e}")
 
 
 # ======================= CRON INSTALLER =======================

@@ -72,19 +72,26 @@ class TestAlpacaClientGetAccountLogging:
 
         with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
             with patch("alpaca_client.logger") as mock_logger:
-                client = AlpacaPaperClient(config_path=temp_config)
-                result = client.get_account()
+                with patch("alpaca_client.emit_event") as mock_emit:
+                    client = AlpacaPaperClient(config_path=temp_config)
+                    result = client.get_account()
 
-                # Verify logger.error was called with exc_info=True
-                mock_logger.error.assert_called()
-                error_call = [c for c in mock_logger.error.call_args_list
-                             if "get_account" in str(c)]
-                assert len(error_call) > 0
-                assert error_call[0][1].get("exc_info") is True
+                    # Verify logger.error was called with exc_info=True
+                    mock_logger.error.assert_called()
+                    error_call = [c for c in mock_logger.error.call_args_list
+                                 if "get_account" in str(c)]
+                    assert len(error_call) > 0
+                    assert error_call[0][1].get("exc_info") is True
 
-                # Verify safe default return
-                assert isinstance(result, dict)
-                assert "error" in result
+                    # Structured ops event must fire (no silent return-only)
+                    assert mock_emit.called
+                    codes = [c.args[0] for c in mock_emit.call_args_list if c.args]
+                    assert any(c in ("BROKER_API_ERROR", "BROKER_TIMEOUT", "BROKER_AUTH_FAIL")
+                               for c in codes)
+
+                    # Verify safe default return
+                    assert isinstance(result, dict)
+                    assert "error" in result
 
     def test_get_account_success_no_error_log(self, temp_config, mock_trading_client):
         """When get_account() succeeds, no error log is produced."""

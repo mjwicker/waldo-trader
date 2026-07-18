@@ -7,3 +7,6 @@ yfinance
 rich
 python-dotenv
 requests
+
+# Testing
+pytest-timeout>=2.4.0     # per-test wall-clock cap for the fast tier (scripts/run_all_tests.sh)

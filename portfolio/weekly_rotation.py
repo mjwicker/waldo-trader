@@ -29,13 +29,14 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 # ---------------------------------------------------------------------------
 _REPO = Path(__file__).resolve().parent.parent
 _LOG_DIR = _REPO / "logs"
-_WIKI_LOG = _REPO.parent / "Wiki" / "log.md"
 _TREND_FILE = _REPO / "waldotrader_data" / "trend_candidates.json"
 _CONFIG_FILE = _REPO / "config" / "strategies.json"
 
 _LOG_DIR.mkdir(exist_ok=True)
 
 sys.path.insert(0, str(_REPO))
+
+from logging_utils import prepend_activity_log, emit_event, job_context  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -351,18 +352,16 @@ def _append_wiki_log(
     n_orders: int,
     symbols: Sequence[str],
 ) -> None:
-    if not _WIKI_LOG.exists():
-        return
+    """Prepend a one-line summary to the project activity log (not Wiki/log.md)."""
     date_str = datetime.now().strftime("%Y-%m-%d")
     mode = "dry-run" if dry_run else "live-paper"
     sym_str = ",".join(symbols) if symbols else "none"
     entry = (
-        f"\n## [{date_str}] waldotrader | weekly-rotation | waldo-trader — "
+        f"## [{date_str}] waldotrader | weekly-rotation | waldo-trader — "
         f"{mode} prune={n_prune} buy={n_buy} → {n_orders} orders "
         f"[{sym_str}]\n"
     )
-    existing = _WIKI_LOG.read_text()
-    _WIKI_LOG.write_text(entry + existing)
+    prepend_activity_log(entry)
 
 
 def _last_price(raw_data: dict, symbol: str) -> float:
@@ -415,6 +414,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    with job_context("weekly_rotation") as ctx:
+        return _run_rotation(args, ctx)
+
+
+def _run_rotation(args: argparse.Namespace, ctx) -> int:
     # --positions-json is offline fixture only — never submit without a broker client
     dry_run = bool(args.dry_run)
     if args.positions_json and not dry_run:
@@ -431,6 +435,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     mode_label = "DRY RUN" if dry_run else "LIVE PAPER"
     print(f"Mode: {mode_label}")
+    print(f"corr_id: {ctx.corr_id}")
     print(f"{'=' * 60}\n")
 
     rot_cfg = load_rotation_config()
@@ -555,6 +560,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if not decision.prune and not decision.buys:
         print("Nothing to rotate this week.")
+        emit_event(
+            "EXEC_PHASE_SUMMARY",
+            job="weekly_rotation",
+            severity="INFO",
+            message="nothing to rotate",
+            corr_id=ctx.corr_id,
+            metrics={"n_prune": 0, "n_buy": 0, "n_orders": 0},
+        )
         _append_wiki_log(
             dry_run=dry_run,
             n_prune=0,
@@ -622,12 +635,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 print(f"    Order {result['order_id']} submitted — status={result['status']}")
                 orders_submitted.append(result)
+                try:
+                    from trading.live_record import record_live_order
+                    reason = order.get("reason") or "weekly_rotation"
+                    record_live_order(
+                        side=side,
+                        symbol=order["symbol"],
+                        qty=qty,
+                        price=float(order.get("price") or 0),
+                        reason=str(reason),
+                        strategy="weekly_rotation",
+                        order_id=str(result.get("order_id", "")),
+                        job="weekly_rotation",
+                        dry_run=False,
+                    )
+                except Exception as rec_exc:
+                    print(f"    [WARN] live_record failed (non-fatal): {rec_exc}")
 
     if orders_skipped:
         print(f"\nSkipped: {orders_skipped}")
     print(f"\n✓ {len(orders_submitted)} order(s), {len(orders_skipped)} skipped.")
 
     all_syms = [p["symbol"] for p in decision.prune] + [b["symbol"] for b in decision.buys]
+    emit_event(
+        "EXEC_PHASE_SUMMARY",
+        job="weekly_rotation",
+        severity="INFO",
+        message=(
+            f"prune={len(decision.prune)} buy={len(decision.buys)} "
+            f"→ {len(orders_submitted)} orders"
+        ),
+        corr_id=ctx.corr_id,
+        metrics={
+            "n_prune": len(decision.prune),
+            "n_buy": len(decision.buys),
+            "n_orders": len(orders_submitted),
+            "symbols": all_syms,
+            "dry_run": dry_run,
+        },
+    )
+    ctx.metrics.update({
+        "n_prune": len(decision.prune),
+        "n_buy": len(decision.buys),
+        "n_orders": len(orders_submitted),
+    })
     _append_wiki_log(
         dry_run=dry_run,
         n_prune=len(decision.prune),

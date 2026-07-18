@@ -8,15 +8,38 @@ Designed to work with our PortfolioManager and strategies.
 
 from pathlib import Path
 import json
+import time
 from datetime import datetime
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import MarketOrderRequest
 from alpaca.trading.enums import OrderSide, TimeInForce
 from rich.console import Console
-from logging_utils import WaldoTraderLogger
+from logging_utils import WaldoTraderLogger, emit_event
 
 console = Console()
 logger = WaldoTraderLogger("alpaca_client")
+_JOB = "alpaca_client"
+
+
+def _broker_error(op: str, exc: BaseException, *, event_code: str = "BROKER_API_ERROR") -> None:
+    """Log + emit structured event for a broker failure. Never raises."""
+    msg = f"Alpaca API call failed: {op}"
+    logger.error(msg, exc_info=True)
+    code = event_code
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if "timeout" in text or "timed out" in text:
+        code = "BROKER_TIMEOUT"
+    elif "auth" in text or "credential" in text or "unauthorized" in text or "401" in text:
+        code = "BROKER_AUTH_FAIL"
+    emit_event(
+        code,
+        job=_JOB,
+        severity="ERROR",
+        message=f"{op}: {exc}"[:500],
+        error_class=name,
+        op=op,
+    )
 
 class AlpacaPaperClient:
     def __init__(self, config_path: str = "config/alpaca.json"):
@@ -41,6 +64,13 @@ class AlpacaPaperClient:
         if not key or key == "PASTE_YOUR_SECRET_KEY_HERE" or not secret or secret == "PASTE_YOUR_SECRET_KEY_HERE":
             console.print("[red]Error: API keys not configured.[/red]")
             console.print("Please update config/alpaca.json with your Paper API Secret Key.")
+            emit_event(
+                "BROKER_AUTH_FAIL",
+                job=_JOB,
+                severity="CRITICAL",
+                message="API keys not configured or still placeholders",
+                op="_connect",
+            )
             return False
 
         try:
@@ -53,7 +83,7 @@ class AlpacaPaperClient:
             return True
         except Exception as e:
             console.print(f"[red]Connection failed: {e}[/red]")
-            logger.error("Alpaca API call failed: _connect", exc_info=True)
+            _broker_error("_connect", e, event_code="BROKER_AUTH_FAIL")
             return False
 
     def get_account(self):
@@ -72,7 +102,7 @@ class AlpacaPaperClient:
                 "last_updated": datetime.now().isoformat()
             }
         except Exception as e:
-            logger.error("Alpaca API call failed: get_account", exc_info=True)
+            _broker_error("get_account", e)
             return {"error": str(e)}
 
     def get_positions(self):
@@ -91,7 +121,7 @@ class AlpacaPaperClient:
             } for p in positions]
         except Exception as e:
             console.print(f"[yellow]Could not fetch positions: {e}[/yellow]")
-            logger.error("Alpaca API call failed: get_positions", exc_info=True)
+            _broker_error("get_positions", e)
             return []
 
     def get_settled_cash(self) -> float:
@@ -103,7 +133,7 @@ class AlpacaPaperClient:
             return float(account.non_marginable_buying_power)
         except Exception as e:
             console.print(f"[yellow]Could not fetch settled cash: {e}[/yellow]")
-            logger.error("Alpaca API call failed: get_settled_cash", exc_info=True)
+            _broker_error("get_settled_cash", e)
             return 0.0
 
     def submit_order(self, symbol: str, qty: float, side: str,
@@ -118,9 +148,11 @@ class AlpacaPaperClient:
             side=order_side,
             time_in_force=TimeInForce(time_in_force),
         )
+        t0 = time.monotonic()
         try:
             order = self.client.submit_order(request)
-            return {
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            result = {
                 "order_id": str(order.id),
                 "symbol": order.symbol,
                 "qty": str(order.qty),
@@ -128,8 +160,30 @@ class AlpacaPaperClient:
                 "status": str(order.status),
                 "submitted_at": str(order.submitted_at),
             }
+            emit_event(
+                "BROKER_ORDER_OK",
+                job=_JOB,
+                severity="INFO",
+                message=f"order submitted {side} {symbol}",
+                symbol=symbol,
+                duration_ms=duration_ms,
+                metrics={"order_id": result["order_id"], "status": result["status"], "qty": result["qty"]},
+                op="submit_order",
+            )
+            return result
         except Exception as e:
+            duration_ms = int((time.monotonic() - t0) * 1000)
             logger.error("Alpaca API call failed: submit_order", exc_info=True)
+            emit_event(
+                "BROKER_ORDER_REJECT",
+                job=_JOB,
+                severity="ERROR",
+                message=str(e)[:500],
+                symbol=symbol,
+                duration_ms=duration_ms,
+                error_class=type(e).__name__,
+                op="submit_order",
+            )
             return {"error": str(e)}
 
     def is_market_open(self) -> bool:
@@ -144,7 +198,7 @@ class AlpacaPaperClient:
             return bool(clock.is_open)
         except Exception as e:
             console.print(f"[yellow]Could not fetch market clock: {e}[/yellow]")
-            logger.error("Alpaca API call failed: is_market_open", exc_info=True)
+            _broker_error("is_market_open", e)
             return False
 
     def try_get_positions(self) -> tuple[bool, list]:
@@ -170,7 +224,7 @@ class AlpacaPaperClient:
             } for p in positions])
         except Exception as e:
             console.print(f"[red]Could not fetch positions: {e}[/red]")
-            logger.error("Alpaca API call failed: try_get_positions", exc_info=True)
+            _broker_error("try_get_positions", e)
             return (False, [])
 
     def get_position_qty(self, symbol: str) -> float:
@@ -187,8 +241,8 @@ class AlpacaPaperClient:
         try:
             asset = self.client.get_asset(symbol)
             return bool(asset.fractionable)
-        except Exception:
-            logger.error("Alpaca API call failed: is_fractionable", exc_info=True)
+        except Exception as e:
+            _broker_error("is_fractionable", e)
             return False
 
     def get_portfolio_history(self, period: str = "all", timeframe: str = "1D") -> list[dict]:
@@ -216,7 +270,7 @@ class AlpacaPaperClient:
             return result
         except Exception as e:
             console.print(f"[yellow]Could not fetch portfolio history: {e}[/yellow]")
-            logger.error("Alpaca API call failed: get_portfolio_history", exc_info=True)
+            _broker_error("get_portfolio_history", e)
             return []
 
     def get_market_bars(self, symbol: str, timeframe: str = "1D", limit: int = 100) -> list[dict]:
@@ -260,7 +314,7 @@ class AlpacaPaperClient:
             return result
         except Exception as e:
             console.print(f"[yellow]Could not fetch market bars for {symbol}: {e}[/yellow]")
-            logger.error("Alpaca API call failed: get_market_bars", exc_info=True)
+            _broker_error("get_market_bars", e)
             return []
 
     def get_status(self):

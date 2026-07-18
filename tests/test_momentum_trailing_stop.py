@@ -80,29 +80,37 @@ def test_trailing_stop_fires_on_pullback_from_peak():
     # Peak should be updated to 120
     assert strategy.peak_prices["NVDA"] == 120.0
 
-    # Now price pulls back to 113.9 (below 5% of peak of 120)
-    # Trailing stop should fire: 120 * (1 - 5/100) = 114
+    # Now price pulls back to 113.9. Gain-retracement trigger (RFC resolved
+    # 2026-07-17): 120 - 5%*(120-100) = 119. 113.9 is well below that.
     pullback_prices = base_prices + [113.9]
     market_data = create_market_data("NVDA", pullback_prices)
     signals = strategy.generate_signals(market_data)
 
-    # Should have a sell signal (trailing stop)
+    # Should have a sell signal (trailing stop) — a PARTIAL TRIM, not a full close.
     sell_signals = [sig for sig in signals if sig.action == "sell"]
     assert len(sell_signals) == 1
     assert "Trailing stop" in sell_signals[0].reason
+    assert sell_signals[0].quantity == pytest.approx(100.0 * strategy.trim_fraction)
 
-    # peak_prices should be cleared after sell
-    assert "NVDA" not in strategy.peak_prices
+    # peak_prices is RESET (re-armed) to the current price, not cleared — the
+    # remaining shares stay open and need a fresh pullback to trim again.
+    assert strategy.peak_prices["NVDA"] == pytest.approx(113.9)
+    # entry_prices is untouched — hard stop still protects the remaining shares
+    # against the original cost basis.
+    assert strategy.entry_prices["NVDA"] == 100.0
+    # No cooldown — the position is still open, this isn't a re-entry decision.
+    assert "NVDA" not in strategy.last_exit_time
 
 
 def test_trailing_stop_not_fixed_entry_percent():
     """
-    Verify that a pullback triggers trailing stop,
-    not a fixed percentage decline from entry.
+    Verify that a pullback triggers trailing stop based on the gain-retracement
+    trigger (peak minus trail_pct of the gain), not a fixed percentage decline
+    from entry.
 
-    Entry at 100, peak at 120, current at 118.
-    - 118 is only 1.8% below entry (not within 8% hard stop)
-    - 118 is 1.67% below peak (not within 5% trailing stop)
+    Entry at 100, peak at 120, current at 119.5.
+    - Gain-retracement trigger: 120 - 5%*(120-100) = 119. 119.5 is above that.
+    - 119.5 is only 0.4% below peak — nowhere near either stop.
     So no exit should fire.
     """
     config = {
@@ -118,14 +126,14 @@ def test_trailing_stop_not_fixed_entry_percent():
     }
     strategy = MomentumStrategy(config)
 
-    # Setup: entry at 100, peak at 120, now at 118
+    # Setup: entry at 100, peak at 120, now at 119.5
     entry_prices = [95, 97, 99, 100, 102]
     strategy.current_positions["NVDA"] = 100.0
     strategy.entry_prices["NVDA"] = 100.0
     strategy.peak_prices["NVDA"] = 120.0
 
-    pullback_to_118 = entry_prices + [105, 110, 115, 120, 118]
-    market_data = create_market_data("NVDA", pullback_to_118)
+    pullback_to_119_5 = entry_prices + [105, 110, 115, 120, 119.5]
+    market_data = create_market_data("NVDA", pullback_to_119_5)
     signals = strategy.generate_signals(market_data)
 
     # No sell should occur
@@ -141,11 +149,11 @@ def test_trailing_stop_not_fixed_entry_percent():
 def test_trailing_stop_fires_before_hard_stop_in_downtrend():
     """
     Scenario: Entry at 100, price peaks at 105, then trends straight down.
-    - Trailing stop (5% from peak=105): fires at 99.75 (5% below 105)
-    - Hard stop (8% from entry=100): fires at 92 (8% below 100)
+    - Trailing stop (gain-retracement): 105 - 5%*(105-100) = 104.75
+    - Hard stop (8% from entry=100): fires at 92
 
-    Expected: Trailing stop should fire first when price hits 99.75,
-    before hard stop at 92.
+    Expected: Trailing stop should fire first when price hits 99.5 (below its
+    104.75 trigger), well before hard stop's 92 floor is anywhere close.
     """
     config = {
         "fast_ma": 5,
@@ -269,11 +277,16 @@ def test_hard_stop_fires_first_when_trailing_stop_wider_than_hard_stop():
 
 def test_no_reentry_within_cooldown_days():
     """
-    After a trailing stop exit, verify no re-entry within exit_cooldown_days.
+    After a full-close exit, verify no re-entry within exit_cooldown_days.
+
+    Uses a HARD STOP exit, not trailing stop — trailing stop is a partial trim
+    as of the 2026-07-17 rework and no longer starts the cooldown (the position
+    stays open, so there's no re-entry decision to guard). Hard stop and MA
+    crossover remain the only full-close paths that set last_exit_time.
 
     Scenario:
     - Buy signal at day 0
-    - Trailing stop exit at day 5
+    - Hard stop exit at day 5 (price craters straight through the 8% floor)
     - Price recovers and crosses MA at day 7
     - Expected: No buy signal at day 7 (still in cooldown)
     """
@@ -309,44 +322,34 @@ def test_no_reentry_within_cooldown_days():
     strategy.entry_prices["TEST"] = 100.0
     strategy.peak_prices["TEST"] = 100.0
 
-    # Days 10-13: Trend to peak of 120
-    prices_2a = prices_1 + [116, 118, 120]  # Peak at 120
-    market_data_2a = {
+    # Days 10-12: Straight down through the hard stop (8% below entry=100 -> 92),
+    # without much of a peak forming first — keeps the trailing-stop trigger
+    # (which is always >= entry_price under gain-retracement) from mattering
+    # here; hard stop is checked first regardless and fires cleanly at 90.
+    prices_2 = prices_1 + [98, 94, 90]
+    market_data_2 = {
         "TEST": {
-            "prices": prices_2a,
-            "volumes": [1_000_000.0] * len(prices_2a),
-            "bar_time": base_date + timedelta(days=len(prices_2a) - 1),
+            "prices": prices_2,
+            "volumes": [1_000_000.0] * len(prices_2),
+            "bar_time": base_date + timedelta(days=len(prices_2) - 1),
         }
     }
-    signals_2a = strategy.generate_signals(market_data_2a)
+    signals_2 = strategy.generate_signals(market_data_2)
 
-    # Verify peak is updated to 120
-    assert strategy.peak_prices["TEST"] == 120.0
-
-    # No sell yet (at 120, trailing stop fires below 114)
-    assert not any(sig.action == "sell" for sig in signals_2a)
-
-    # Day 14: Pullback to 113.9 (below 5% of peak=120) to trigger trailing stop
-    prices_2b = prices_2a + [118, 113.9]  # Pullback to 113.9
-    market_data_2b = {
-        "TEST": {
-            "prices": prices_2b,
-            "volumes": [1_000_000.0] * len(prices_2b),
-            "bar_time": base_date + timedelta(days=len(prices_2b) - 1),
-        }
-    }
-    signals_2b = strategy.generate_signals(market_data_2b)
-
-    # Should have sell signal at day 14 (trailing stop)
-    sell_signals = [sig for sig in signals_2b if sig.action == "sell"]
+    # Should have a sell signal (hard stop, full close)
+    sell_signals = [sig for sig in signals_2 if sig.action == "sell"]
     assert len(sell_signals) == 1
+    assert "Stop-loss" in sell_signals[0].reason
+    assert sell_signals[0].quantity == 100.0  # full close, not a partial trim
 
     # Record the exit time
     assert "TEST" in strategy.last_exit_time
-    exit_time = strategy.last_exit_time["TEST"]
+    # entry/peak tracking fully cleared (full close, unlike a trailing-stop trim)
+    assert "TEST" not in strategy.entry_prices
+    assert "TEST" not in strategy.peak_prices
 
-    # Days 15-19: Price recovers, but we're still in cooldown
-    prices_3 = prices_2b + [115, 116, 117, 118, 119]
+    # Days 13-17: Price recovers, but we're still in cooldown
+    prices_3 = prices_2 + [92, 95, 98, 101, 104]
     market_data_3 = {
         "TEST": {
             "prices": prices_3,
@@ -361,6 +364,7 @@ def test_no_reentry_within_cooldown_days():
 
     # Should not have buy signal due to cooldown
     buy_signals = [sig for sig in signals_3 if sig.action == "buy"]
+    assert len(buy_signals) == 0
     # The cooldown should prevent entry
     # For this test, verify that the exit was recorded with a timestamp
     assert strategy.last_exit_time["TEST"] is not None
@@ -420,10 +424,11 @@ def test_reentry_after_cooldown_expires():
 # Test 5: Peak prices cleared on sell signal
 # ════════════════════════════════════════════════════════════════════════════
 
-def test_peak_prices_cleared_on_trailing_stop_sell():
+def test_peak_prices_reset_on_trailing_stop_trim():
     """
-    Verify that peak_prices[symbol] is cleared when _emit_sell() is called
-    due to trailing stop.
+    Verify that peak_prices[symbol] is RESET to the current price (re-armed),
+    not cleared, when a trailing-stop trim fires — the position stays open
+    (2026-07-17 rework: trailing stop is a partial trim, not a full close).
     """
     config = {
         "fast_ma": 5,
@@ -446,19 +451,20 @@ def test_peak_prices_cleared_on_trailing_stop_sell():
     assert "CLEAR" in strategy.peak_prices
     assert strategy.peak_prices["CLEAR"] == 110.0
 
-    # Price drops to trigger trailing stop
-    # Need at least 10 bars for slow_ma calculation
-    # 5% below 110 = 104.5, so we need strictly below 104.5
-    prices = [95, 97, 99, 100, 102, 105, 110, 108, 107, 104.4]  # Below 5% of 110
+    # Price drops to trigger trailing stop. Gain-retracement trigger:
+    # 110 - 5%*(110-100) = 109.5. Need strictly below that (hard stop at
+    # 100*0.92=92 doesn't fire here, so this is unambiguously a trailing trim).
+    prices = [95, 97, 99, 100, 102, 105, 110, 108, 107, 104.4]
     market_data = create_market_data("CLEAR", prices)
     signals = strategy.generate_signals(market_data)
 
-    # Should have sell signal
+    # Should have sell signal — a partial trim
     sell_signals = [sig for sig in signals if sig.action == "sell"]
     assert len(sell_signals) == 1
+    assert sell_signals[0].quantity == pytest.approx(100.0 * strategy.trim_fraction)
 
-    # peak_prices should be cleared
-    assert "CLEAR" not in strategy.peak_prices
+    # peak_prices should be RESET to the current price, not cleared
+    assert strategy.peak_prices["CLEAR"] == pytest.approx(104.4)
 
 
 def test_entry_prices_cleared_on_hard_stop_sell():
@@ -487,9 +493,10 @@ def test_entry_prices_cleared_on_hard_stop_sell():
     assert "ENTRY" in strategy.entry_prices
     assert strategy.entry_prices["ENTRY"] == 100.0
 
-    # Price drops to hard stop (8% below 100 = 92)
+    # Price drops through hard stop (8% below 100 = 92) — strictly below, not
+    # exactly on the boundary (the check is current_price < hard_stop).
     # Need at least 10 bars for slow_ma calculation
-    prices = [95, 97, 99, 100, 102, 105, 100, 98, 95, 92]
+    prices = [95, 97, 99, 100, 102, 105, 100, 98, 95, 90]
     market_data = create_market_data("ENTRY", prices)
     signals = strategy.generate_signals(market_data)
 
@@ -620,10 +627,108 @@ def test_multiple_symbols_tracked_independently():
 
     signals = strategy.generate_signals(market_data)
 
-    # Both should have sell signals
+    # Both should have sell signals (trailing-stop partial trims, not full closes —
+    # hard stop at 92 doesn't fire for either symbol here)
     sell_signals = {sig.symbol: sig for sig in signals if sig.action == "sell"}
     assert len(sell_signals) == 2
 
-    # Both should be cleared
-    assert "SYM1" not in strategy.peak_prices
-    assert "SYM2" not in strategy.peak_prices
+    # Both re-armed independently to their own current price, not cleared
+    assert strategy.peak_prices["SYM1"] == pytest.approx(104.4)
+    assert strategy.peak_prices["SYM2"] == pytest.approx(99.7)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Trail-stop rework (RFC resolved 2026-07-17): partial trim + re-arm + trim_fraction
+# ════════════════════════════════════════════════════════════════════════════
+
+
+def test_trailing_stop_trim_quantity_uses_trim_fraction():
+    """A trailing-stop trim sells exactly position * trim_fraction, not the
+    full position — and a custom trim_fraction is honored."""
+    config = {
+        "fast_ma": 5, "slow_ma": 10, "momentum_period": 3, "min_momentum": 1.0,
+        "volume_sma_period": 3, "atr_period": 3,
+        "trailing_stop_pct": 5.0, "stop_loss_percent": 8.0,
+        "exit_cooldown_days": 5, "trim_fraction": 0.3,
+    }
+    strategy = MomentumStrategy(config)
+    assert strategy.trim_fraction == 0.3
+
+    strategy.current_positions["TRIM"] = 200.0
+    strategy.entry_prices["TRIM"] = 100.0
+    strategy.peak_prices["TRIM"] = 120.0
+
+    prices = [95, 97, 99, 100, 102, 105, 110, 115, 120, 113.9]
+    market_data = create_market_data("TRIM", prices)
+    signals = strategy.generate_signals(market_data)
+
+    sell_signals = [sig for sig in signals if sig.action == "sell"]
+    assert len(sell_signals) == 1
+    assert sell_signals[0].quantity == pytest.approx(200.0 * 0.3)
+
+
+def test_trim_fraction_defaults_to_point_four():
+    """trim_fraction defaults to 0.4 when not set in config."""
+    config = {
+        "fast_ma": 5, "slow_ma": 10, "momentum_period": 3, "min_momentum": 1.0,
+        "volume_sma_period": 3, "atr_period": 3,
+        "trailing_stop_pct": 5.0, "stop_loss_percent": 8.0, "exit_cooldown_days": 5,
+    }
+    strategy = MomentumStrategy(config)
+    assert strategy.trim_fraction == 0.4
+
+
+def test_re_armed_peak_requires_fresh_pullback_to_trim_again():
+    """After a trailing-stop trim re-arms the peak, a price that's still below
+    the OLD peak but at or above the NEW (re-armed) trigger does not trim
+    again — it needs its own fresh pullback from the new peak.
+    """
+    config = {
+        "fast_ma": 5, "slow_ma": 10, "momentum_period": 3, "min_momentum": 1.0,
+        "volume_sma_period": 3, "atr_period": 3,
+        "trailing_stop_pct": 5.0, "stop_loss_percent": 8.0, "exit_cooldown_days": 5,
+    }
+    strategy = MomentumStrategy(config)
+
+    strategy.current_positions["REARM"] = 100.0
+    strategy.entry_prices["REARM"] = 100.0
+    strategy.peak_prices["REARM"] = 120.0
+
+    # First trim: pullback to 113.9 (below the 119 trigger from peak=120)
+    prices_1 = [95, 97, 99, 100, 102, 105, 110, 115, 120, 113.9]
+    signals_1 = strategy.generate_signals(create_market_data("REARM", prices_1))
+    assert len([s for s in signals_1 if s.action == "sell"]) == 1
+    assert strategy.peak_prices["REARM"] == pytest.approx(113.9)
+
+    # Second bar: price ticks up slightly to 114 — still well below the OLD
+    # peak of 120, but ABOVE the new re-armed trigger (113.9 - 5%*(113.9-100)
+    # = 113.9 - 0.695 = 113.205). Should NOT trim again.
+    prices_2 = prices_1 + [114]
+    signals_2 = strategy.generate_signals(create_market_data("REARM", prices_2))
+    assert len([s for s in signals_2 if s.action == "sell"]) == 0
+    # Peak updates to the new high (114, since it's above the re-armed 113.9)
+    assert strategy.peak_prices["REARM"] == pytest.approx(114)
+
+
+def test_hard_stop_always_full_close_even_with_small_trim_fraction():
+    """Hard stop is always a full close regardless of trim_fraction — decision
+    (d) from the resolved RFC."""
+    config = {
+        "fast_ma": 5, "slow_ma": 10, "momentum_period": 3, "min_momentum": 1.0,
+        "volume_sma_period": 3, "atr_period": 3,
+        "trailing_stop_pct": 5.0, "stop_loss_percent": 8.0,
+        "exit_cooldown_days": 5, "trim_fraction": 0.1,  # small trim fraction
+    }
+    strategy = MomentumStrategy(config)
+
+    strategy.current_positions["HARD"] = 100.0
+    strategy.entry_prices["HARD"] = 100.0
+    strategy.peak_prices["HARD"] = 100.0  # no gain — isolates hard stop cleanly
+
+    prices = [95, 97, 99, 100, 102, 105, 100, 95, 92, 88]  # well below hard stop (92)
+    signals = strategy.generate_signals(create_market_data("HARD", prices))
+
+    sell_signals = [sig for sig in signals if sig.action == "sell"]
+    assert len(sell_signals) == 1
+    assert "Stop-loss" in sell_signals[0].reason
+    assert sell_signals[0].quantity == 100.0  # full close, not 100*0.1

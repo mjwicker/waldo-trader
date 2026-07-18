@@ -16,9 +16,22 @@ class MomentumStrategy(BaseStrategy):
     Includes cooldown period after exits to prevent whipsaw re-entries.
 
     Exit hierarchy (evaluated in order; first trigger wins):
-      1. Trailing stop   — current_price < peak × (1 - trailing_stop_pct / 100)
-      2. Hard stop-loss  — current_price < entry × (1 - stop_loss_percent / 100)
-      3. MA crossover    — fast MA crosses below slow MA
+      1. Hard stop-loss  — current_price < entry × (1 - stop_loss_percent / 100).
+                            Always a full close, regardless of trim_fraction. Checked
+                            BEFORE trailing stop (reordered 2026-07-17) — see note 2.
+      2. Trailing stop   — current_price < peak - trailing_stop_pct/100 * (peak - entry)
+                            (gain-retracement geometry — RFC resolved 2026-07-17).
+                            **Partial trim** (trim_fraction of held position); remaining
+                            shares re-arm with a fresh peak (= current_price) rather than
+                            fully closing. Does not start the re-entry cooldown — the
+                            position is still open, this isn't an exit.
+                            Must be checked AFTER hard stop: under gain-retracement,
+                            the trailing trigger is mathematically always >= entry_price
+                            (a weighted average between peak and entry that never crosses
+                            entry for trail_pct in (0, 100]), while hard_stop is always
+                            < entry_price. Checking trailing stop first would make hard
+                            stop permanently unreachable.
+      3. MA crossover    — fast MA crosses below slow MA. Always a full close.
     """
 
     def __init__(self, config: Dict):
@@ -32,6 +45,10 @@ class MomentumStrategy(BaseStrategy):
         self.exit_cooldown_days = config.get("exit_cooldown_days", 5)
         self.trailing_stop_pct = config.get("trailing_stop_pct", 5.0)
         self.stop_loss_percent = config.get("stop_loss_percent", 8.0)
+        # Fraction of the held position trimmed on each trailing-stop trigger
+        # (RFC resolved 2026-07-17 — partial trim, not full close). Remaining
+        # shares stay open and re-arm with a fresh peak.
+        self.trim_fraction = config.get("trim_fraction", 0.4)
         self.last_exit_time: Dict[str, datetime] = {}
         self.peak_prices: Dict[str, float] = {}
         self.entry_prices: Dict[str, float] = {}
@@ -59,7 +76,7 @@ class MomentumStrategy(BaseStrategy):
         atr = tr.rolling(window=length).mean().iloc[-1]
         return float(atr)
 
-    def _emit_sell(
+    def _emit_full_close(
         self,
         symbol: str,
         position: float,
@@ -67,7 +84,11 @@ class MomentumStrategy(BaseStrategy):
         bar_time: datetime,
         reason: str,
     ) -> TradeSignal:
-        """Record exit bookkeeping and return a sell TradeSignal."""
+        """Full position close — hard stop or MA crossover.
+
+        Clears peak/entry tracking and starts the re-entry cooldown, since the
+        position is genuinely flat after this.
+        """
         self.last_exit_time[symbol] = bar_time
         self.peak_prices.pop(symbol, None)
         self.entry_prices.pop(symbol, None)
@@ -75,6 +96,33 @@ class MomentumStrategy(BaseStrategy):
             symbol=symbol,
             action="sell",
             quantity=position,
+            price=current_price,
+            reason=reason,
+            timestamp=bar_time,
+        )
+
+    def _emit_trailing_stop_trim(
+        self,
+        symbol: str,
+        position: float,
+        current_price: float,
+        bar_time: datetime,
+        reason: str,
+    ) -> TradeSignal:
+        """Partial trim on a trailing-stop trigger.
+
+        Sells trim_fraction of the held position. entry_prices is left
+        untouched (the hard stop still protects the remaining shares against
+        the original cost basis) and peak_prices is reset to current_price —
+        a fresh peak for the remaining shares, so the next trim needs its own
+        pullback rather than firing again immediately against the stale peak.
+        No cooldown: the position stays open, this isn't a re-entry decision.
+        """
+        self.peak_prices[symbol] = current_price
+        return TradeSignal(
+            symbol=symbol,
+            action="sell",
+            quantity=position * self.trim_fraction,
             price=current_price,
             reason=reason,
             timestamp=bar_time,
@@ -119,29 +167,45 @@ class MomentumStrategy(BaseStrategy):
                     )
                     peak = self.peak_prices[symbol]
 
-                    # ── Exit 1: Trailing stop (pullback from peak) ───────────
-                    trailing_trigger = peak * (1 - self.trailing_stop_pct / 100)
-                    if current_price < trailing_trigger:
-                        drop_pct = (peak - current_price) / peak * 100
-                        signals.append(self._emit_sell(
-                            symbol, position, current_price, bar_time,
-                            f"Trailing stop hit (peak={peak:.2f}, drop={drop_pct:.1f}%)",
-                        ))
-                        continue
-
-                    # ── Exit 2: Hard stop-loss (floor below entry) ───────────
+                    # ── Exit 1: Hard stop-loss (floor below entry) ───────────
+                    # Checked BEFORE trailing stop (reordered 2026-07-17). Under
+                    # gain-retracement, trailing_trigger = peak - trail%*(peak-entry)
+                    # is mathematically always >= entry_price for any trail_pct in
+                    # (0, 100] — a weighted average that never drops below entry
+                    # (at trail_pct=100%, trigger == entry exactly; it only gets
+                    # closer to entry as trail_pct grows, never past it). hard_stop
+                    # is always strictly below entry_price. So hard_stop < entry_price
+                    # <= trailing_trigger ALWAYS — if trailing stop were still checked
+                    # first with its "continue", hard stop could never fire; it would
+                    # be silently unreachable dead logic. Hard stop is the absolute
+                    # capital-loss floor and must win regardless of the softer,
+                    # partial trailing-stop trigger — decision (d) says it's always a
+                    # full close, which only means something if it can actually fire.
                     hard_stop = entry_price * (1 - self.stop_loss_percent / 100)
                     if current_price < hard_stop:
                         loss_pct = (entry_price - current_price) / entry_price * 100
-                        signals.append(self._emit_sell(
+                        signals.append(self._emit_full_close(
                             symbol, position, current_price, bar_time,
                             f"Stop-loss hit ({loss_pct:.1f}% below entry {entry_price:.2f})",
                         ))
                         continue
 
+                    # ── Exit 2: Trailing stop (pullback from peak, gain-retracement) ─
+                    # trigger = peak - trail_pct% of the gain (peak - entry), not a
+                    # flat % of the peak price — RFC resolved 2026-07-17.
+                    trailing_trigger = peak - (self.trailing_stop_pct / 100) * (peak - entry_price)
+                    if current_price < trailing_trigger:
+                        drop_pct = (peak - current_price) / peak * 100
+                        signals.append(self._emit_trailing_stop_trim(
+                            symbol, position, current_price, bar_time,
+                            f"Trailing stop hit (peak={peak:.2f}, drop={drop_pct:.1f}%, "
+                            f"trim={self.trim_fraction:.0%})",
+                        ))
+                        continue
+
                     # ── Exit 3: MA crossover bearish ─────────────────────────
                     if fast < slow:
-                        signals.append(self._emit_sell(
+                        signals.append(self._emit_full_close(
                             symbol, position, current_price, bar_time,
                             "MA crossover bearish - exit",
                         ))

@@ -27,7 +27,9 @@ from zoneinfo import ZoneInfo
 _REPO = Path(__file__).resolve().parent
 _RESULTS_DIR = _REPO / "results"
 _CONFIG_PATH = _REPO / "config" / "alpaca.json"
-_WIKI_LOG = _REPO.parent / "Wiki" / "log.md"
+# Operational alerts: activity.md (human) + events.jsonl (machine spine)
+_WIKI_LOG = _REPO / "logs" / "activity.md"
+_EVENTS_LOG = _REPO / "logs" / "events.jsonl"
 
 _ET = ZoneInfo("America/New_York")
 _MARKET_OPEN = (9, 30)   # hour, minute  ET
@@ -199,49 +201,135 @@ def gate3_alpaca_active() -> tuple[bool, str]:
 
 
 def gate4_no_recent_alerts() -> tuple[bool, str]:
-    """Gate 4 — Zero [ALERT] lines in Wiki/log.md for last 3 days of trader entries."""
-    if not _WIKI_LOG.exists():
-        # No log file means no alerts — pass
-        return (True, "")
+    """Gate 4 — No recent ops alerts in events.jsonl or activity.md (last N days).
+
+    Checks (in order):
+      1. logs/events.jsonl — ERROR/CRITICAL severity, or SWEEP_SUMMARY with
+         metrics.status == ALERT, or event_code in the hard-alert set
+      2. logs/activity.md — header lines with status: ALERT, or body [ALERT] tags
+    """
+    from datetime import timedelta
 
     now = datetime.now(tz=timezone.utc)
-    cutoff_date = now.date()
+    window_start = (now - timedelta(days=_ALERT_WINDOW_DAYS)).date()
+    alert_hits: list[str] = []
 
-    # Collect dates of log sections that are trader-related and within last N days
-    text = _WIKI_LOG.read_text()
-    lines = text.splitlines()
+    # --- 1. Structured events spine ---
+    if _EVENTS_LOG.exists():
+        hard_codes = {
+            "BROKER_AUTH_FAIL",
+            "JOB_FAIL",
+            "PREFLIGHT_FAIL",
+            "SOFT_HIGH_CRASH_RATE",
+        }
+        try:
+            with open(_EVENTS_LOG, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    ts = rec.get("ts")
+                    if not ts:
+                        continue
+                    try:
+                        parsed = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        if parsed.date() < window_start:
+                            continue
+                    except ValueError:
+                        continue
 
-    # Pattern: ## [YYYY-MM-DD] ... waldo-trader ...
-    header_pattern = re.compile(
-        r"^##\s+\[(\d{4}-\d{2}-\d{2})\].*waldo.?trader", re.IGNORECASE
-    )
+                    sev = str(rec.get("severity", "")).upper()
+                    code = str(rec.get("event_code", ""))
+                    job = str(rec.get("job", ""))
+                    metrics = rec.get("metrics") or {}
+                    status = str(metrics.get("status", "")).upper() if isinstance(metrics, dict) else ""
 
-    # We want to check entries dated within the last _ALERT_WINDOW_DAYS days
-    from datetime import timedelta
-    window_start = cutoff_date - timedelta(days=_ALERT_WINDOW_DAYS)
+                    # Do not latch on preflight's own outcome events (self-reference).
+                    if code in ("PREFLIGHT_OK", "PREFLIGHT_FAIL") or job == "preflight":
+                        continue
+                    # Test/smoke jobs must not arm-block live trading
+                    if job.startswith("smoke") or job.startswith("test"):
+                        continue
+                    # Do not latch on the executor's own "preflight failed" abort echo.
+                    # live_executor.py sets ctx.metrics["error"] = "preflight failed" and
+                    # returns without raising when a prior Gate 4 run failed; job_context()
+                    # then emits a JOB_FAIL (job="executor", severity=ERROR) for that abort.
+                    # Counting that JOB_FAIL here re-arms Gate 4 on its own past failure —
+                    # a self-reinforcing latch that never clears within the alert window
+                    # even after the original underlying condition resolves (2026-07-17).
+                    if code == "JOB_FAIL" and "preflight failed" in str(
+                        rec.get("message", "")
+                    ).lower():
+                        continue
+                    # Research sweep ALERTs are an advisory signal for the research
+                    # pipeline (strategy quality, promotion decisions), not a live-trading
+                    # risk condition — do not arm-block risk exits solely because research
+                    # wrote a SWEEP ALERT (2026-07-17).
+                    if job == "research_loop" and (
+                        status == "ALERT" or code == "SWEEP_SUMMARY"
+                    ):
+                        continue
 
-    # Scan through lines, track current section date and look for [ALERT] tags
-    current_section_in_window = False
-    alert_lines: list[str] = []
+                    is_alert = (
+                        sev in ("ERROR", "CRITICAL")
+                        or code in hard_codes
+                        or (code == "SWEEP_SUMMARY" and status == "ALERT")
+                        or status == "ALERT"
+                    )
+                    if is_alert:
+                        msg = rec.get("message") or code
+                        alert_hits.append(f"event:{code}:{msg}"[:120])
+        except OSError:
+            pass
 
-    for line in lines:
-        m = header_pattern.match(line)
-        if m:
-            try:
-                entry_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
-                current_section_in_window = entry_date >= window_start
-            except ValueError:
-                current_section_in_window = False
-        elif current_section_in_window and "[ALERT]" in line:
-            alert_lines.append(line.strip())
+    # --- 2. Human activity log (fallback / dual channel) ---
+    if _WIKI_LOG.exists():
+        try:
+            text = _WIKI_LOG.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        lines = text.splitlines()
+        header_pattern = re.compile(
+            r"^##\s+\[(\d{4}-\d{2}-\d{2})\].*waldo.?trader", re.IGNORECASE
+        )
+        current_section_in_window = False
+        for line in lines:
+            m = header_pattern.match(line)
+            if m:
+                try:
+                    entry_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+                    current_section_in_window = entry_date >= window_start
+                except ValueError:
+                    current_section_in_window = False
+                # Research backtest sweep summaries (research_loop.py::_log_to_wiki(),
+                # header format "waldo-trader | backtest | sweep — ...") are the
+                # activity.md equivalent of the events.jsonl SWEEP_SUMMARY/research_loop
+                # exclusion above — an advisory research-pipeline signal, not a
+                # live-trading risk condition. Do not arm-block Gate 4 on these
+                # (2026-07-17; same fix as the events.jsonl branch, item (b)).
+                if "| backtest | sweep" in line.lower():
+                    continue
+                # Header itself may carry status: ALERT (sweep one-liners)
+                if current_section_in_window and re.search(
+                    r"status:\s*ALERT", line, re.IGNORECASE
+                ):
+                    alert_hits.append(line.strip()[:120])
+            elif current_section_in_window and "[ALERT]" in line:
+                alert_hits.append(line.strip()[:120])
 
-    if not alert_lines:
+    if not alert_hits:
         return (True, "")
-    preview = "; ".join(alert_lines[:3])
+    preview = "; ".join(alert_hits[:3])
     return (
         False,
-        f"Gate 4 FAIL: {len(alert_lines)} [ALERT] line(s) in last {_ALERT_WINDOW_DAYS} days "
-        f"of trader log — {preview}",
+        f"Gate 4 FAIL: {len(alert_hits)} alert(s) in last {_ALERT_WINDOW_DAYS} days "
+        f"of trader ops log — {preview}",
     )
 
 
@@ -333,6 +421,26 @@ def run_gates(
     gates.append(("gate6", gate6_paper_mode_confirmed()))
 
     failures = [reason for _name, (passed, reason) in gates if not passed]
+
+    try:
+        from logging_utils import emit_event
+        if failures:
+            emit_event(
+                "PREFLIGHT_FAIL",
+                job="preflight",
+                severity="ERROR",
+                message="; ".join(failures)[:500],
+                metrics={"gates_failed": len(failures)},
+            )
+        else:
+            emit_event(
+                "PREFLIGHT_OK",
+                job="preflight",
+                severity="INFO",
+                message="all gates passed",
+            )
+    except Exception:
+        pass
 
     if failures:
         return (False, "\n".join(failures))

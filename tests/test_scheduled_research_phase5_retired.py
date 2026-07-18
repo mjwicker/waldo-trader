@@ -5,6 +5,11 @@ Validates that:
   - cycle_summary["status"] reports "success" at the end of a complete run
   - The rebalancer phase is marked as "retired" in the cycle summary
   - No TypeError from stale Champion schema occurs
+
+3 of 4 tests call the real scheduled_research.main(), which runs Phase 5's
+actual ResearchLoop backtest (unmocked, ~15-20 min per test with the default
+WALDO_TRADER_RESEARCH_RUNS=12) — marked @pytest.mark.slow so the fast tier
+doesn't run them.
 """
 
 import pytest
@@ -27,6 +32,7 @@ def temp_logs_dir(tmp_path: Path):
 class TestScheduledResearchPhase5Retired:
     """Tests for Phase 5 rebalancer retirement in scheduled_research.py"""
 
+    @pytest.mark.slow
     def test_cycle_summary_status_success_on_completion(self, temp_logs_dir):
         """Verify cycle_summary["status"] is 'success' after a complete run."""
         mock_state = {
@@ -76,6 +82,7 @@ class TestScheduledResearchPhase5Retired:
 
                             assert summary["status"] == "success", "Cycle status must be 'success'"
 
+    @pytest.mark.slow
     def test_rebalancer_phase_marked_retired_not_executed(self, temp_logs_dir):
         """Verify Phase 5 (rebalancer) is marked as 'retired' and not executed."""
         mock_state = {
@@ -149,6 +156,7 @@ class TestScheduledResearchPhase5Retired:
         assert "import research_director" not in source_code, \
             "research_director module should not be imported in scheduled_research.py"
 
+    @pytest.mark.slow
     def test_all_phases_present_in_summary(self, temp_logs_dir):
         """Verify all 5 phases are present in the cycle summary (Phase 5 as 'retired')."""
         mock_state = {

@@ -5,7 +5,7 @@ tests, and iterates on algorithmic trading strategies in paper mode. No predicti
 the AI reads trade results and proposes strategy adjustments for the next run.
 
 ## Planning and Roadmap
-See `~/Documents/Waldo/Wiki/projects/waldo-trader/roadmap.md` for roadmap and sprint state.
+See `~/Documents/Waldo/Wiki/projects/waldo-trader/roadmap.md` for roadmap and queue state.
 The Wiki is the source of truth for all planning — this file is identity + conventions only.
 
 ## What It Is
@@ -43,7 +43,7 @@ research loop:
 1. Update `Wiki/projects/waldo-trader/changelog.md` — new entry at top (ADDED/FIXED/CHANGED/REMOVED + WHY); explain why changes were made, not just what changed
 2. Stage changelog + code in one commit
 3. Append to `Wiki/log.md`: `## [YYYY-MM-DD] claude | commit | waldo-trader — vX.Y.Z description`
-4. Update `Wiki/sprint.md` task status if applicable (🔵 → ✅)
+4. Update `Wiki/task-queue.md` task status if applicable (🔵 → ✅)
 
 Do NOT report a task as complete until the changelog entry is staged.
 
@@ -62,4 +62,4 @@ These are verifiable code-state facts. `doc-check` runs each command and reports
 | Coding agent exists | `test -f coding_agent.py` |
 
 ## Shared-State Discipline
-See parent `../.claude/CLAUDE.md` for shared-state rules. Also update `Wiki/projects/waldo-trader/roadmap.md` if sprint state changed.
+See parent `../.claude/CLAUDE.md` for shared-state rules. Also update `Wiki/projects/waldo-trader/roadmap.md` if queue state changed.

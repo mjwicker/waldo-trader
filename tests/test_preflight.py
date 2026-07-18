@@ -332,10 +332,17 @@ class TestGate3AlpacaActive:
 
 
 class TestGate4NoRecentAlerts:
-    """Gate 4 — Zero [ALERT] lines in Wiki/log.md for last 3 days."""
+    """Gate 4 — alerts from events.jsonl and activity.md (last N days)."""
 
-    def test_gate4_with_alert_in_log_within_window_fails(self, patch_wiki_log):
-        """Gate4 fails when [ALERT] found in log within window."""
+    @pytest.fixture
+    def empty_events(self, tmp_path):
+        """Isolate gate4 from real logs/events.jsonl."""
+        events = tmp_path / "events.jsonl"
+        with patch("preflight._EVENTS_LOG", events):
+            yield events
+
+    def test_gate4_with_alert_in_log_within_window_fails(self, patch_wiki_log, empty_events):
+        """Gate4 fails when [ALERT] found in activity body within window."""
         log_path = patch_wiki_log
         now = datetime.now(tz=timezone.utc)
         today_str = now.strftime("%Y-%m-%d")
@@ -350,25 +357,197 @@ More content
         log_path.write_text(log_content)
 
         with patch("preflight._WIKI_LOG", log_path):
-            passed, reason = gate4_no_recent_alerts()
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
 
         assert not passed, "Gate 4 should fail when [ALERT] found in window"
-        assert "[ALERT]" in reason
+        assert "ALERT" in reason or "alert" in reason.lower()
 
-    def test_gate4_with_no_log_file_passes(self, patch_wiki_log):
+    def test_gate4_status_alert_on_non_sweep_header_fails(self, patch_wiki_log, empty_events):
+        """Gate4 fails on an activity header carrying status: ALERT, for a
+        non-research-sweep source (the general mechanism, distinct from the
+        backtest|sweep exclusion below)."""
+        log_path = patch_wiki_log
+        today_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+        log_path.write_text(
+            f"## [{today_str}] waldo-trader | health_check | drawdown — "
+            f"open_positions: 3, max_dd_pct: 12.4, status: ALERT\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert not passed
+        assert "ALERT" in reason or "alert" in reason.lower()
+
+    def test_gate4_backtest_sweep_header_alert_does_not_fail(self, patch_wiki_log, empty_events):
+        """Gate4 does NOT fail on a research_loop backtest|sweep header carrying
+        status: ALERT in activity.md (2026-07-17 fix, item (b), activity.md
+        channel — the dual-channel equivalent of the events.jsonl SWEEP_SUMMARY
+        exclusion). Verified against the real repo's logs/activity.md, which had
+        8 of these actively latching Gate 4 before this fix."""
+        log_path = patch_wiki_log
+        today_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+        log_path.write_text(
+            f"## [{today_str}] waldo-trader | backtest | sweep — "
+            f"strategy: momentum, runs: 12, best_sharpe: 0.5, status: ALERT\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert passed, "backtest|sweep header ALERT must not arm-block Gate 4"
+        assert reason == ""
+
+    def test_gate4_error_event_fails(self, patch_wiki_log, empty_events):
+        """Gate4 fails on recent ERROR severity in events.jsonl."""
+        log_path = patch_wiki_log
+        log_path.write_text("")  # no activity alerts
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "BROKER_API_ERROR",
+                "message": "get_account failed",
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert not passed
+        assert "BROKER_API_ERROR" in reason or "alert" in reason.lower()
+
+    def test_gate4_research_loop_sweep_alert_does_not_fail(self, patch_wiki_log, empty_events):
+        """Gate4 does NOT fail on a job=research_loop SWEEP_SUMMARY ALERT (2026-07-17 fix).
+
+        Research sweep alerts are an advisory signal for the research pipeline
+        (strategy quality, promotion decisions), not a live-trading risk condition —
+        they must not arm-block risk exits. Was previously an unconditional Gate 4
+        failure; this was the Gate 4 self-latch bug's item (b)."""
+        log_path = patch_wiki_log
+        log_path.write_text("")
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "research_loop",
+                "severity": "WARN",
+                "event_code": "SWEEP_SUMMARY",
+                "message": "sweep",
+                "metrics": {"status": "ALERT", "crash_count": 3},
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert passed, "research_loop SWEEP ALERT must not arm-block Gate 4"
+        assert reason == ""
+
+    def test_gate4_non_research_status_alert_still_fails(self, patch_wiki_log, empty_events):
+        """A status=ALERT event from a non-research_loop job still fails Gate 4 —
+        the research_loop exclusion must not become a blanket ALERT bypass."""
+        log_path = patch_wiki_log
+        log_path.write_text("")
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "health_check",
+                "severity": "WARN",
+                "event_code": "HEALTH_SUMMARY",
+                "message": "drawdown check",
+                "metrics": {"status": "ALERT"},
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert not passed
+
+    def test_gate4_executor_preflight_failed_echo_does_not_latch(self, patch_wiki_log, empty_events):
+        """A JOB_FAIL from job=executor with message 'preflight failed' does NOT
+        re-fail Gate 4 (2026-07-17 fix, item (a)).
+
+        This is the actual self-latch bug: live_executor.py aborts on a Gate 4
+        failure, job_context() emits JOB_FAIL(job='executor', message='preflight
+        failed') for that abort, and the next run's Gate 4 scan was previously
+        picking that event back up as a fresh alert — re-arming itself forever
+        within the 3-day window, even after the original condition resolved."""
+        log_path = patch_wiki_log
+        log_path.write_text("")
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "JOB_FAIL",
+                "message": "preflight failed",
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert passed, "executor's own preflight-failed echo must not self-latch Gate 4"
+        assert reason == ""
+
+    def test_gate4_unrelated_job_fail_still_fails(self, patch_wiki_log, empty_events):
+        """A JOB_FAIL from a real, independent failure (not the preflight echo)
+        still fails Gate 4 — the exclusion must be narrow, not a blanket
+        JOB_FAIL bypass."""
+        log_path = patch_wiki_log
+        log_path.write_text("")
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "JOB_FAIL",
+                "message": "AlpacaAPIError: connection reset",
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert not passed
+
+    def test_gate4_broker_auth_fail_still_fails(self, patch_wiki_log, empty_events):
+        """A real BROKER_AUTH_FAIL event still fails Gate 4 — hard-alert codes are
+        unaffected by the self-latch fix (item (c) / test list item 3)."""
+        log_path = patch_wiki_log
+        log_path.write_text("")
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "BROKER_AUTH_FAIL",
+                "message": "401 Unauthorized",
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
+        assert not passed
+        assert "BROKER_AUTH_FAIL" in reason
+
+    def test_gate4_with_no_log_file_passes(self, patch_wiki_log, empty_events):
         """Gate4 passes when log file doesn't exist."""
         log_path = patch_wiki_log
-        # Ensure log doesn't exist
         assert not log_path.exists()
+        assert not empty_events.exists()
 
         with patch("preflight._WIKI_LOG", log_path):
-            passed, reason = gate4_no_recent_alerts()
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
 
         assert passed, "Gate 4 should pass when no log file exists"
         assert reason == ""
 
-    def test_gate4_with_no_alerts_passes(self, patch_wiki_log):
-        """Gate4 passes when no [ALERT] found in window."""
+    def test_gate4_with_no_alerts_passes(self, patch_wiki_log, empty_events):
+        """Gate4 passes when no alerts found in window."""
         log_path = patch_wiki_log
         now = datetime.now(tz=timezone.utc)
         today_str = now.strftime("%Y-%m-%d")
@@ -381,9 +560,19 @@ Some normal content without alerts
 More content
 """
         log_path.write_text(log_content)
+        empty_events.write_text(
+            json.dumps({
+                "ts": now.isoformat(),
+                "job": "executor",
+                "severity": "INFO",
+                "event_code": "EXEC_PHASE_SUMMARY",
+                "message": "ok",
+            }) + "\n"
+        )
 
         with patch("preflight._WIKI_LOG", log_path):
-            passed, reason = gate4_no_recent_alerts()
+            with patch("preflight._EVENTS_LOG", empty_events):
+                passed, reason = gate4_no_recent_alerts()
 
         assert passed, "Gate 4 should pass when no [ALERT] in window"
         assert reason == ""
@@ -507,17 +696,19 @@ class TestRunGatesIntegration:
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(config))
 
-        # Create empty log (no alerts)
+        # Create empty log (no alerts) + empty events spine
         log_path = patch_wiki_log
         log_path.write_text("# Trading Log\n\n")
+        events_path = log_path.parent / "events.jsonl"
 
         with patch("preflight._RESULTS_DIR", temp_results):
             with patch("preflight._CONFIG_PATH", config_path):
                 with patch("preflight._WIKI_LOG", log_path):
-                    # Run with skip flags to bypass Alpaca API and market hours checks
-                    passed, reason = run_gates(
-                        skip_market_hours=True, skip_alpaca=True
-                    )
+                    with patch("preflight._EVENTS_LOG", events_path):
+                        # Run with skip flags to bypass Alpaca API and market hours checks
+                        passed, reason = run_gates(
+                            skip_market_hours=True, skip_alpaca=True
+                        )
 
         assert passed is True, f"run_gates should return True, got reason: {reason}"
         assert reason == "", "Reason should be empty on pass"
@@ -551,15 +742,17 @@ class TestRunGatesIntegration:
         # Create empty log (no alerts)
         log_path = patch_wiki_log
         log_path.write_text("# Log\n")
+        events_path = log_path.parent / "events.jsonl"
 
         with patch("preflight._RESULTS_DIR", temp_results):
             with patch("preflight._CONFIG_PATH", config_path):
                 with patch("preflight._WIKI_LOG", log_path):
-                    with patch("sys.argv", ["preflight", "--skip-market-hours", "--skip-alpaca"]):
-                        with patch("sys.exit") as mock_exit:
-                            from preflight import main
-                            main()
-                            mock_exit.assert_called_once_with(0)
+                    with patch("preflight._EVENTS_LOG", events_path):
+                        with patch("sys.argv", ["preflight", "--skip-market-hours", "--skip-alpaca"]):
+                            with patch("sys.exit") as mock_exit:
+                                from preflight import main
+                                main()
+                                mock_exit.assert_called_once_with(0)
 
     def test_cli_exits_2_on_gate_failure(self, patch_results_dir, patch_config_path, patch_wiki_log):
         """CLI exits with code 2 when a gate fails."""
@@ -588,15 +781,17 @@ class TestRunGatesIntegration:
 
         log_path = patch_wiki_log
         log_path.write_text("# Log\n")
+        events_path = log_path.parent / "events.jsonl"
 
         with patch("preflight._RESULTS_DIR", temp_results):
             with patch("preflight._CONFIG_PATH", config_path):
                 with patch("preflight._WIKI_LOG", log_path):
-                    with patch("sys.argv", ["preflight", "--skip-market-hours", "--skip-alpaca"]):
-                        with patch("sys.exit") as mock_exit:
-                            from preflight import main
-                            main()
-                            mock_exit.assert_called_once_with(2)
+                    with patch("preflight._EVENTS_LOG", events_path):
+                        with patch("sys.argv", ["preflight", "--skip-market-hours", "--skip-alpaca"]):
+                            with patch("sys.exit") as mock_exit:
+                                from preflight import main
+                                main()
+                                mock_exit.assert_called_once_with(2)
 
 
 # =====================================================================

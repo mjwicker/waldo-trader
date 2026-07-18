@@ -109,6 +109,30 @@ class TestResolveSellQuantity:
         assert resolve_sell_quantity(10.0 - 1e-9, 10.0) == 10.0
 
 
+class TestLiveExecutorResolvesPartialSellQuantity:
+    """Trail-stop rework (2026-07-17): live_executor.py's per-signal sell loop
+    must resolve sig.quantity against the actual held quantity via
+    resolve_sell_quantity(), not always sell the full held amount.
+
+    Narrower in scope than the quarantined TestLiveExecutorWiring above (which
+    covers a separate, larger plan_session_orders()/rank_buy_signals() rewrite
+    of the whole order-planning flow — not part of this RFC). This test only
+    covers the specific sell-quantity-resolution line that the trail-stop
+    rework's partial-trim signals depend on.
+    """
+
+    def test_resolve_sell_quantity_imported(self):
+        src = (_REPO / "live_executor.py").read_text()
+        assert "from portfolio.lifecycle import resolve_sell_quantity" in src
+
+    def test_sell_quantity_resolution_uses_resolve_sell_quantity(self):
+        src = (_REPO / "live_executor.py").read_text()
+        assert "resolve_sell_quantity(sig.quantity" in src
+        # The old unconditional full-held fallback must be gone — a partial
+        # trailing-stop trim would otherwise still be silently sold in full.
+        assert "current_positions.get(sig.symbol, sig.quantity)" not in src
+
+
 # ── Layer A: multi-buy ranking + session plan ─────────────────────────────
 
 

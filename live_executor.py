@@ -48,7 +48,6 @@ _REPO = Path(__file__).resolve().parent
 _RESULTS_DIR = _REPO / "results"
 _CHAMPION_FILE = _RESULTS_DIR / "current_champion.json"
 _LOG_DIR = _REPO / "logs"
-_WIKI_LOG = _REPO.parent / "Wiki" / "log.md"
 
 _LOG_DIR.mkdir(exist_ok=True)
 
@@ -65,7 +64,13 @@ from alpaca_client import AlpacaPaperClient  # noqa: E402
 from preflight import run_gates  # noqa: E402
 from trading_calendar import is_trading_day  # noqa: E402
 from portfolio.manager import PortfolioManager  # noqa: E402
+from portfolio.lifecycle import resolve_sell_quantity  # noqa: E402
 from strategies.base import TradeSignal  # noqa: E402
+from logging_utils import prepend_activity_log, emit_event, job_context  # noqa: E402
+
+# Cross-run peak tracking for live trailing stops (avg_entry alone is not enough).
+_DATA_DIR = _REPO / "waldotrader_data"
+_POSITION_STATE_FILE = _DATA_DIR / "position_state.json"
 
 
 # ---------------------------------------------------------------------------
@@ -76,12 +81,25 @@ def load_champion() -> dict | None:
     """Return champion dict from current_champion.json, or None if missing/invalid."""
     if not _CHAMPION_FILE.exists():
         print("[ERROR] No champion file found. Run the research loop first.")
+        emit_event(
+            "EXEC_NO_CHAMPION",
+            job="executor",
+            severity="ERROR",
+            message="No champion file found",
+        )
         return None
     try:
         with _CHAMPION_FILE.open() as fh:
             return json.load(fh)
     except Exception as e:
         print(f"[ERROR] Could not read champion file: {e}")
+        emit_event(
+            "EXEC_NO_CHAMPION",
+            job="executor",
+            severity="ERROR",
+            message=f"Could not read champion file: {e}",
+            error_class=type(e).__name__,
+        )
         return None
 
 
@@ -107,8 +125,17 @@ def held_symbols_missing_from_universe(
     return sorted(s for s in held if s not in screened)
 
 
-def dataframe_to_strategy_format(market_data: dict) -> dict:
-    """Convert {symbol: DataFrame} → {symbol: {prices, volumes, bar_time}}."""
+def dataframe_to_strategy_format(
+    market_data: dict,
+    entry_prices: dict[str, float] | None = None,
+) -> dict:
+    """Convert {symbol: DataFrame} → {symbol: {prices, volumes, bar_time, …}}.
+
+    Optional ``entry_prices`` injects broker cost basis per symbol so mean-reversion
+    (and any strategy that reads ``data["entry_price"]``) can evaluate stops on a
+    fresh instance without backtest-style in-memory history.
+    """
+    entry_prices = entry_prices or {}
     result = {}
     for symbol, df in market_data.items():
         if df is None or df.empty:
@@ -123,8 +150,126 @@ def dataframe_to_strategy_format(market_data: dict) -> dict:
         bar_time = df.index[-1] if hasattr(df.index[-1], "to_pydatetime") else datetime.now()
         if hasattr(bar_time, "to_pydatetime"):
             bar_time = bar_time.to_pydatetime()
-        result[symbol] = {"prices": prices, "volumes": volumes, "bar_time": bar_time}
+        row = {"prices": prices, "volumes": volumes, "bar_time": bar_time}
+        if symbol in entry_prices and entry_prices[symbol] > 0:
+            row["entry_price"] = float(entry_prices[symbol])
+        result[symbol] = row
     return result
+
+
+def avg_entry_from_positions(raw_positions: list) -> dict[str, float]:
+    """Map symbol → broker avg_entry_price for open lots."""
+    out: dict[str, float] = {}
+    for p in raw_positions or []:
+        sym = p.get("symbol")
+        if not sym:
+            continue
+        try:
+            avg = float(p.get("avg_entry_price") or 0)
+        except (TypeError, ValueError):
+            avg = 0.0
+        if avg > 0:
+            out[str(sym)] = avg
+    return out
+
+
+def last_close_from_market_data(market_data: dict, symbol: str) -> float | None:
+    """Best-effort last close for a symbol DataFrame in raw_data."""
+    df = market_data.get(symbol)
+    if df is None or getattr(df, "empty", True):
+        return None
+    close_col = next((c for c in df.columns if str(c).lower() == "close"), None)
+    if close_col is None:
+        return None
+    series = df[close_col].dropna()
+    if series.empty:
+        return None
+    try:
+        return float(series.iloc[-1])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def load_position_state(path: Path = _POSITION_STATE_FILE) -> dict:
+    """Load peak/entry state persisted across executor runs."""
+    if not path.exists():
+        return {"peaks": {}}
+    try:
+        with path.open() as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {"peaks": {}}
+        peaks = data.get("peaks") or {}
+        if not isinstance(peaks, dict):
+            peaks = {}
+        return {"peaks": {str(k): float(v) for k, v in peaks.items() if float(v) > 0}}
+    except Exception as exc:
+        print(f"[WARN] could not read position_state.json: {exc}")
+        return {"peaks": {}}
+
+
+def save_position_state(
+    peaks: dict[str, float],
+    held_symbols: set[str] | list[str] | dict,
+    path: Path = _POSITION_STATE_FILE,
+) -> None:
+    """Persist peaks for still-held symbols; drop peaks for fully exited names."""
+    if isinstance(held_symbols, dict):
+        held = set(held_symbols.keys())
+    else:
+        held = set(held_symbols)
+    cleaned = {
+        sym: float(px)
+        for sym, px in (peaks or {}).items()
+        if sym in held and float(px) > 0
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w") as fh:
+            json.dump({"peaks": cleaned, "updated": datetime.now().isoformat()}, fh, indent=2)
+    except Exception as exc:
+        print(f"[WARN] could not write position_state.json: {exc}")
+
+
+def hydrate_strategy_exits(
+    strategy,
+    *,
+    positions: dict[str, float],
+    avg_entry: dict[str, float],
+    peaks: dict[str, float],
+    market_data: dict,
+) -> dict[str, float]:
+    """Seed a fresh strategy instance with broker cost basis + cross-run peaks.
+
+    Momentum uses instance ``entry_prices`` / ``peak_prices``. Mean-reversion reads
+    ``entry_price`` from market_data (injected separately via dataframe_to_strategy_format).
+
+    Returns the updated peaks map (for symbols in this family) to persist after the run.
+    """
+    updated_peaks = dict(peaks)
+    for sym, qty in (positions or {}).items():
+        if qty <= 0:
+            continue
+        entry = avg_entry.get(sym)
+        if entry is None or entry <= 0:
+            continue
+        last = last_close_from_market_data(market_data, sym)
+        prior_peak = updated_peaks.get(sym)
+        # Peak must never be below entry; track max of prior peak, entry, and last close.
+        candidates = [entry]
+        if prior_peak is not None and prior_peak > 0:
+            candidates.append(float(prior_peak))
+        if last is not None and last > 0:
+            candidates.append(float(last))
+        peak = max(candidates)
+        updated_peaks[sym] = peak
+
+        if hasattr(strategy, "entry_prices") and isinstance(strategy.entry_prices, dict):
+            strategy.entry_prices[sym] = float(entry)
+        if hasattr(strategy, "peak_prices") and isinstance(strategy.peak_prices, dict):
+            strategy.peak_prices[sym] = float(peak)
+
+    return updated_peaks
 
 
 # ---------------------------------------------------------------------------
@@ -179,12 +324,18 @@ def main() -> int:
                         help="Force-sell all open positions regardless of strategy signals. Ignores buy signals. Use to exit all positions manually.")
     args = parser.parse_args()
 
+    with job_context("executor", phase=args.phase) as ctx:
+        return _run_executor(args, ctx)
+
+
+def _run_executor(args: argparse.Namespace, ctx) -> int:
     print(f"\n{'='*60}")
     print(f"WaldoTrader Live Executor — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     mode_label = "DRY RUN" if args.dry_run else "LIVE PAPER"
     if args.liquidate:
         mode_label += " [LIQUIDATE ALL]"
     print(f"Mode: {mode_label}  Phase: {args.phase.upper()}")
+    print(f"corr_id: {ctx.corr_id}")
     print(f"{'='*60}\n")
 
     # ── 1. Preflight gates ───────────────────────────────────────────────
@@ -200,12 +351,16 @@ def main() -> int:
         print(f"  {message}")
     if not passed and not args.dry_run:
         print("\n[ABORT] Preflight gates failed. Use --force to skip market-hours gate.")
+        ctx.ok = False
+        ctx.metrics["error"] = "preflight failed"
         return 2
     print()
 
     # ── 2. Load champion ────────────────────────────────────────────────
     champion = load_champion()
     if champion is None:
+        ctx.ok = False
+        ctx.metrics["error"] = "no champion"
         return 1
 
     strategy_name = champion.get("strategy", "momentum")
@@ -261,6 +416,16 @@ def main() -> int:
         if prune_signals:
             print(f"[PRUNE] {len(prune_signals)} position(s) flagged for forced exit — "
                   f"will be prepended to sell signals")
+            emit_event(
+                "EXEC_PRUNE",
+                job="executor",
+                severity="WARN",
+                message=f"{len(prune_signals)} position(s) flagged for forced exit",
+                phase=args.phase,
+                corr_id=ctx.corr_id,
+                metrics={"count": len(prune_signals),
+                         "symbols": [s.symbol for s in prune_signals]},
+            )
 
         print(f"Alpaca account: settled_cash=${settled_cash:,.2f}  "
               f"portfolio_value=${portfolio_value:,.2f}  "
@@ -285,15 +450,24 @@ def main() -> int:
         )
         raw_data.update(download_data(held_extra))
         for sym in held_extra:
-            if sym in raw_data:
+            if sym in raw_data and raw_data[sym] is not None and not getattr(raw_data[sym], "empty", False):
                 print(
                     f"[INFO] re-registered out-of-universe position {sym} "
                     f"for exit evaluation"
                 )
             else:
                 print(
-                    f"[WARN] Orphan position {sym}: held but no market data "
+                    f"[ERROR] Orphan position {sym}: held but no market data "
                     f"returned — exit not evaluated."
+                )
+                emit_event(
+                    "MARKET_DATA_FAIL",
+                    job="executor",
+                    severity="ERROR",
+                    message=f"held {sym}: no bars after re-registration download",
+                    symbol=sym,
+                    phase=args.phase,
+                    corr_id=ctx.corr_id,
                 )
     print(f"  Loaded {len(raw_data)} symbols\n")
 
@@ -334,18 +508,51 @@ def main() -> int:
     champ_strategy.current_positions = {s: q for s, q in current_positions.items()
                                          if s in champ_data}
 
+    # Broker cost basis + cross-run peaks so hard/trailing stops work on a fresh instance
+    avg_entry = avg_entry_from_positions(raw_positions)
+    position_state = load_position_state()
+    peaks: dict[str, float] = dict(position_state.get("peaks") or {})
+    peaks = hydrate_strategy_exits(
+        champ_strategy,
+        positions=champ_strategy.current_positions,
+        avg_entry=avg_entry,
+        peaks=peaks,
+        market_data=champ_data,
+    )
+    if champ_strategy.current_positions and avg_entry:
+        for sym in sorted(champ_strategy.current_positions):
+            if sym in avg_entry:
+                last = last_close_from_market_data(champ_data, sym)
+                last_s = f"{last:.2f}" if last is not None else "?"
+                print(
+                    f"  [HYDRATE] {sym} entry={avg_entry[sym]:.2f} "
+                    f"peak={peaks.get(sym, avg_entry[sym]):.2f} last={last_s}"
+                )
+
     # Remaining orphans = held but still no bars after re-registration attempt
     orphans = [s for s in current_positions
                if s not in champ_data and s not in off_data]
+    held_missing_bars = list(orphans)
     for sym in orphans:
         print(
-            f"[WARN] Orphan position {sym}: not in any family dataset after "
+            f"[ERROR] Orphan position {sym}: not in any family dataset after "
             f"re-registration, exit not evaluated."
+        )
+        emit_event(
+            "EXEC_ORPHAN",
+            job="executor",
+            severity="ERROR",
+            message=f"orphan {sym}: exit not evaluated (held missing bars)",
+            symbol=sym,
+            phase=args.phase,
+            corr_id=ctx.corr_id,
         )
 
     # Champion-family signals (entries + exits within that family)
     champ_signals: list = (
-        champ_strategy.generate_signals(dataframe_to_strategy_format(champ_data))
+        champ_strategy.generate_signals(
+            dataframe_to_strategy_format(champ_data, entry_prices=avg_entry)
+        )
         if champ_data else []
     )
 
@@ -355,13 +562,47 @@ def main() -> int:
     if off_positions and off_data:
         off_strategy = OffStrategy({})          # default params fine — exit evaluation only
         off_strategy.current_positions = off_positions
-        raw_off = off_strategy.generate_signals(dataframe_to_strategy_format(off_data))
+        peaks = hydrate_strategy_exits(
+            off_strategy,
+            positions=off_positions,
+            avg_entry=avg_entry,
+            peaks=peaks,
+            market_data=off_data,
+        )
+        raw_off = off_strategy.generate_signals(
+            dataframe_to_strategy_format(off_data, entry_prices=avg_entry)
+        )
         off_sell_signals = [s for s in raw_off if s.action == "sell"]
         if off_sell_signals:
             print(f"  Off-family exits: {[s.symbol for s in off_sell_signals]}")
+
+    # Persist peaks for still-held symbols (drops fully exited names)
+    save_position_state(peaks, current_positions)
+
     # Entries: champion family only. Exits: both families + risk prune.
     # Prune signals lead so they take priority; dedup by symbol drops later duplicates.
+    # Held symbols with no bars: block new buys this session (exits on bar-backed names still run).
     buy_signals  = [s for s in champ_signals if s.action == "buy"]
+    if held_missing_bars and buy_signals:
+        print(
+            f"[ERROR] Blocking {len(buy_signals)} new buy(s) — held symbol(s) missing bars: "
+            f"{sorted(held_missing_bars)}"
+        )
+        emit_event(
+            "MARKET_DATA_FAIL",
+            job="executor",
+            severity="ERROR",
+            message=(
+                f"blocked new buys; held missing bars: {sorted(held_missing_bars)}"
+            ),
+            phase=args.phase,
+            corr_id=ctx.corr_id,
+            metrics={
+                "held_missing": sorted(held_missing_bars),
+                "blocked_buys": [s.symbol for s in buy_signals],
+            },
+        )
+        buy_signals = []
     _raw_sells   = prune_signals + [s for s in champ_signals if s.action == "sell"] + off_sell_signals
     _seen_sells: set[str] = set()
     sell_signals = []
@@ -424,6 +665,27 @@ def main() -> int:
 
     if not signals:
         print("No signals today. Nothing to submit.")
+        emit_event(
+            "EXEC_ZERO_SIGNALS",
+            job="executor",
+            severity="INFO",
+            message=f"zero signals phase={args.phase} strategy={strategy_name}",
+            phase=args.phase,
+            champion=strategy_name,
+            corr_id=ctx.corr_id,
+            metrics={"n_buy": 0, "n_sell": 0, "n_orders": 0},
+        )
+        emit_event(
+            "EXEC_PHASE_SUMMARY",
+            job="executor",
+            severity="INFO",
+            message=f"{args.phase} {strategy_name} 0B/0S → 0 orders",
+            phase=args.phase,
+            champion=strategy_name,
+            corr_id=ctx.corr_id,
+            metrics={"n_buy": 0, "n_sell": 0, "n_orders": 0, "dry_run": args.dry_run},
+        )
+        ctx.metrics.update({"n_buy": 0, "n_sell": 0, "n_orders": 0})
         _append_log(strategy_name, params, signals, settled_cash, dry_run=args.dry_run, phase=args.phase)
         _snapshot_equity(args.dry_run, client)
         return 0
@@ -446,8 +708,15 @@ def main() -> int:
                 orders_skipped.append((sig.symbol, "qty too small"))
                 continue
         else:
-            # Sell: use actual held quantity from Alpaca
-            qty = current_positions.get(sig.symbol, sig.quantity)
+            # Sell: resolve against actual held quantity from Alpaca. A signal
+            # quantity smaller than what's held (e.g. a trailing-stop partial
+            # trim) is honored as a partial sell; None/0/negative/>=held all
+            # resolve to a full close — see resolve_sell_quantity() docstring.
+            # Previously this always sold the full held quantity regardless of
+            # what the strategy signal requested (T-Trader-trail-stop-rework,
+            # 2026-07-17).
+            held = current_positions.get(sig.symbol, 0.0)
+            qty = resolve_sell_quantity(sig.quantity, held)
             if qty <= 0:
                 orders_skipped.append((sig.symbol, "no position to sell"))
                 continue
@@ -473,13 +742,55 @@ def main() -> int:
             else:
                 print(f"    Order {result['order_id']} submitted — status={result['status']}")
                 orders_submitted.append(result)
+                try:
+                    from trading.live_record import record_live_order
+                    record_live_order(
+                        side=sig.action,
+                        symbol=sig.symbol,
+                        qty=qty,
+                        price=float(sig.price or 0),
+                        reason=getattr(sig, "reason", "") or "",
+                        strategy=strategy_name,
+                        order_id=str(result.get("order_id", "")),
+                        job="executor",
+                        dry_run=False,
+                    )
+                except Exception as rec_exc:
+                    print(f"    [WARN] live_record failed (non-fatal): {rec_exc}")
 
     if orders_skipped:
         print(f"\nSkipped: {orders_skipped}")
 
     print(f"\n✓ {len(orders_submitted)} order(s) submitted, {len(orders_skipped)} skipped.")
 
-    # ── 8. Log to Wiki/log.md ────────────────────────────────────────────
+    n_buy = sum(1 for s in signals if s.action == "buy")
+    n_sell = sum(1 for s in signals if s.action == "sell")
+    emit_event(
+        "EXEC_PHASE_SUMMARY",
+        job="executor",
+        severity="INFO",
+        message=(
+            f"{args.phase} {strategy_name} {n_buy}B/{n_sell}S → "
+            f"{len(orders_submitted)} orders"
+        ),
+        phase=args.phase,
+        champion=strategy_name,
+        corr_id=ctx.corr_id,
+        metrics={
+            "n_buy": n_buy,
+            "n_sell": n_sell,
+            "n_orders": len(orders_submitted),
+            "n_skipped": len(orders_skipped),
+            "dry_run": args.dry_run,
+        },
+    )
+    ctx.metrics.update({
+        "n_buy": n_buy,
+        "n_sell": n_sell,
+        "n_orders": len(orders_submitted),
+    })
+
+    # ── 8. Log to project activity log (logs/activity.md) ────────────────
     _append_log(strategy_name, params, signals, settled_cash,
                 orders=orders_submitted, dry_run=args.dry_run, phase=args.phase)
 
@@ -497,9 +808,11 @@ def _prune_check(settled_cash: float, raw_positions: list, portfolio_value: floa
     Triggers (configured in strategies.json → risk_management):
       1. settled_cash < 0  — account is in margin debt (illegal on a cash account)
       2. position market value > prune_oversized_pct of portfolio equity
+      3. unrealized loss >= prune_max_loss_pct vs broker avg_entry_price (default 8%)
 
     Prune signals are prepended to sell_signals so they run before strategy exits
-    and cannot be blocked by the buy-side cash guard.
+    and cannot be blocked by the buy-side cash guard. Uses broker-truth cost basis,
+    so it works even when strategy instances are fresh each run (no entry_prices).
     """
     try:
         with open(_REPO / "config" / "strategies.json") as fh:
@@ -511,6 +824,7 @@ def _prune_check(settled_cash: float, raw_positions: list, portfolio_value: floa
     risk        = cfg.get("risk_management", {})
     oversized   = risk.get("prune_oversized_pct", 50) / 100
     neg_cash    = risk.get("prune_on_negative_cash", True)
+    max_loss_pct = float(risk.get("prune_max_loss_pct", 8))
 
     if not raw_positions:
         return []
@@ -523,11 +837,16 @@ def _prune_check(settled_cash: float, raw_positions: list, portfolio_value: floa
         qty          = float(p.get("qty", 0))
         market_value = float(p.get("market_value", 0))
         price        = market_value / qty if qty > 0 else 0.0
+        try:
+            avg_entry = float(p.get("avg_entry_price") or 0)
+        except (TypeError, ValueError):
+            avg_entry = 0.0
 
         if qty <= 0 or symbol in seen:
             continue
 
         reasons = []
+        loss_pct: float | None = None
 
         if neg_cash and settled_cash < 0:
             reasons.append(f"settled_cash=${settled_cash:,.2f} — margin debt detected on cash account")
@@ -537,6 +856,15 @@ def _prune_check(settled_cash: float, raw_positions: list, portfolio_value: floa
                 f"position is {market_value / portfolio_value * 100:.1f}% of portfolio "
                 f"(limit {oversized * 100:.0f}%)"
             )
+
+        # Broker-truth unrealized loss vs cost basis (independent of strategy state)
+        if avg_entry > 0 and price > 0 and max_loss_pct > 0:
+            loss_pct = (avg_entry - price) / avg_entry * 100.0
+            if loss_pct >= max_loss_pct:
+                reasons.append(
+                    f"unrealized loss {loss_pct:.1f}% >= prune_max_loss_pct "
+                    f"{max_loss_pct:.0f}% (entry={avg_entry:.2f}, mark={price:.2f})"
+                )
 
         if reasons:
             reason_str = "; ".join(reasons)
@@ -553,20 +881,17 @@ def _prune_check(settled_cash: float, raw_positions: list, portfolio_value: floa
 
 def _append_log(strategy: str, params: dict, signals, settled_cash: float,
                 orders: list | None = None, dry_run: bool = False, phase: str = "close") -> None:
-    """Prepend a one-line summary entry to Wiki/log.md."""
-    if not _WIKI_LOG.exists():
-        return
+    """Prepend a one-line summary entry to the project activity log."""
     date_str  = datetime.now().strftime("%Y-%m-%d")
     mode      = "dry-run" if dry_run else "live-paper"
     n_buy     = sum(1 for s in signals if s.action == "buy")
     n_sell    = sum(1 for s in signals if s.action == "sell")
     n_orders  = len(orders) if orders else 0
     entry = (
-        f"\n## [{date_str}] Claude | executor | waldo-trader — "
+        f"## [{date_str}] Claude | executor | waldo-trader — "
         f"{mode} {phase} {strategy} {n_buy}B/{n_sell}S signals → {n_orders} orders submitted\n"
     )
-    existing = _WIKI_LOG.read_text()
-    _WIKI_LOG.write_text(entry + existing)
+    prepend_activity_log(entry)
 
 
 if __name__ == "__main__":
