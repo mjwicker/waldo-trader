@@ -12,10 +12,12 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from preflight import (
+    PreflightResult,
     run_gates,
     gate1_backtest_quality,
     gate2_trade_count_stability,
     gate3_alpaca_active,
+    gate4_collect_alerts,
     gate4_no_recent_alerts,
     gate5_market_hours,
     gate6_paper_mode_confirmed,
@@ -23,6 +25,7 @@ from preflight import (
     _MIN_RUNS_FOR_GATES,
     _MIN_SHARPE,
     _ALERT_WINDOW_DAYS,
+    _GATE4_HARD_CODES,
     _REPO,
     _RESULTS_DIR,
     _CONFIG_PATH,
@@ -533,6 +536,63 @@ More content
         assert not passed
         assert "BROKER_AUTH_FAIL" in reason
 
+    def test_gate4_broker_auth_fail_is_hard_class(self, patch_wiki_log, empty_events):
+        """BROKER_AUTH_FAIL is classified HARD (full-abort), not soft."""
+        log_path = patch_wiki_log
+        log_path.write_text("")
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "BROKER_AUTH_FAIL",
+                "message": "401 Unauthorized",
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                soft, hard = gate4_collect_alerts()
+        assert hard, "BROKER_AUTH_FAIL must land in hard_hits"
+        assert not soft
+        assert "BROKER_AUTH_FAIL" in hard[0]
+        assert "BROKER_AUTH_FAIL" in _GATE4_HARD_CODES
+
+    def test_gate4_job_fail_is_soft_class(self, patch_wiki_log, empty_events):
+        """Unrelated JOB_FAIL is SOFT — blocks new buys, not risk exits."""
+        log_path = patch_wiki_log
+        log_path.write_text("")
+        now = datetime.now(tz=timezone.utc).isoformat()
+        empty_events.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "JOB_FAIL",
+                "message": "AlpacaAPIError: connection reset",
+            }) + "\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                soft, hard = gate4_collect_alerts()
+        assert soft, "JOB_FAIL must land in soft_hits"
+        assert not hard
+        assert "JOB_FAIL" in soft[0]
+
+    def test_gate4_activity_alert_is_soft_class(self, patch_wiki_log, empty_events):
+        """activity.md [ALERT] body tags are always SOFT arming class."""
+        log_path = patch_wiki_log
+        today = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+        log_path.write_text(
+            f"## [{today}] claude | ops | waldo-trader — incident\n"
+            f"[ALERT] unexpected drawdown on paper account\n"
+        )
+        with patch("preflight._WIKI_LOG", log_path):
+            with patch("preflight._EVENTS_LOG", empty_events):
+                soft, hard = gate4_collect_alerts()
+        assert soft
+        assert not hard
+
     def test_gate4_with_no_log_file_passes(self, patch_wiki_log, empty_events):
         """Gate4 passes when log file doesn't exist."""
         log_path = patch_wiki_log
@@ -661,40 +721,44 @@ class TestGate6PaperModeConfirmed:
 
 
 # =====================================================================
-# Contract: run_gates() — Aggregate Behavior
+# Contract: run_gates() — Aggregate Behavior + split arming
 # =====================================================================
 
 
+def _write_passing_results(temp_results: Path, n: int = 5) -> None:
+    temp_results.mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        result = {
+            "sharpe": 0.7 + i * 0.01,
+            "num_trades": 50 + (i % 3),
+            "status": "completed",
+        }
+        (temp_results / f"backtest_{i}.json").write_text(json.dumps(result))
+
+
+def _write_paper_config(config_path: Path) -> None:
+    config = {
+        "paper": {
+            "api_key": "pk_test_123",
+            "api_secret": "sk_test_456",
+            "base_url": "https://paper-api.alpaca.markets",
+        }
+    }
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(config))
+
+
 class TestRunGatesIntegration:
-    """run_gates returns (bool, str); CLI exits 0 on pass, 2 on failure."""
+    """run_gates returns PreflightResult; CLI exits 0 on pass, 2 on failure."""
 
     def test_run_gates_returns_true_when_all_gates_pass_with_skip_flags(
         self, patch_results_dir, patch_config_path, patch_wiki_log
     ):
-        """run_gates returns (True, "") when all gates pass with skip flags."""
+        """run_gates returns passed=True when all gates pass with skip flags."""
         temp_results = patch_results_dir
-        temp_results.mkdir(parents=True, exist_ok=True)
-
-        # Create sufficient passing results
-        for i in range(5):
-            result = {
-                "sharpe": 0.7 + i * 0.01,
-                "num_trades": 50 + (i % 3),
-                "status": "completed",
-            }
-            (temp_results / f"backtest_{i}.json").write_text(json.dumps(result))
-
-        # Create valid config
+        _write_passing_results(temp_results)
         config_path = patch_config_path
-        config = {
-            "paper": {
-                "api_key": "pk_test_123",
-                "api_secret": "sk_test_456",
-                "base_url": "https://paper-api.alpaca.markets",
-            }
-        }
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(config))
+        _write_paper_config(config_path)
 
         # Create empty log (no alerts) + empty events spine
         log_path = patch_wiki_log
@@ -706,38 +770,134 @@ class TestRunGatesIntegration:
                 with patch("preflight._WIKI_LOG", log_path):
                     with patch("preflight._EVENTS_LOG", events_path):
                         # Run with skip flags to bypass Alpaca API and market hours checks
-                        passed, reason = run_gates(
+                        result = run_gates(
                             skip_market_hours=True, skip_alpaca=True
                         )
 
-        assert passed is True, f"run_gates should return True, got reason: {reason}"
-        assert reason == "", "Reason should be empty on pass"
+        assert isinstance(result, PreflightResult)
+        assert result.passed is True, f"run_gates should pass, got reason: {result.reason}"
+        assert result.reason == "", "Reason should be empty on pass"
+        assert result.new_buys_blocked is False
+        assert result.exits_allowed is True
+        # Backward-compatible unpack
+        passed, reason = result
+        assert passed is True and reason == ""
 
-    def test_cli_exits_0_on_all_gates_pass(self, patch_results_dir, patch_config_path, patch_wiki_log):
-        """CLI exits with code 0 when all gates pass."""
+    def test_run_gates_soft_alert_blocks_buys_allows_exits(
+        self, patch_results_dir, patch_config_path, patch_wiki_log
+    ):
+        """Soft Gate-4 JOB_FAIL → new_buys_blocked, exits_allowed, not full pass."""
         temp_results = patch_results_dir
-        temp_results.mkdir(parents=True, exist_ok=True)
+        _write_passing_results(temp_results)
+        config_path = patch_config_path
+        _write_paper_config(config_path)
 
-        # Create sufficient passing results
-        for i in range(5):
-            result = {
-                "sharpe": 0.7,
-                "num_trades": 50,
-                "status": "completed",
-            }
-            (temp_results / f"backtest_{i}.json").write_text(json.dumps(result))
+        log_path = patch_wiki_log
+        log_path.write_text("# Log\n")
+        events_path = log_path.parent / "events.jsonl"
+        now = datetime.now(tz=timezone.utc).isoformat()
+        events_path.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "JOB_FAIL",
+                "message": "AlpacaAPIError: connection reset",
+            }) + "\n"
+        )
 
-        # Create valid config
+        with patch("preflight._RESULTS_DIR", temp_results):
+            with patch("preflight._CONFIG_PATH", config_path):
+                with patch("preflight._WIKI_LOG", log_path):
+                    with patch("preflight._EVENTS_LOG", events_path):
+                        result = run_gates(
+                            skip_market_hours=True, skip_alpaca=True
+                        )
+
+        assert result.passed is False
+        assert result.new_buys_blocked is True
+        assert result.exits_allowed is True
+        assert result.soft_reasons
+        assert not result.hard_reasons
+        assert "Gate 4" in result.reason
+
+    def test_run_gates_hard_alert_full_abort(
+        self, patch_results_dir, patch_config_path, patch_wiki_log
+    ):
+        """BROKER_AUTH_FAIL → exits_allowed=False (full abort choice)."""
+        temp_results = patch_results_dir
+        _write_passing_results(temp_results)
+        config_path = patch_config_path
+        _write_paper_config(config_path)
+
+        log_path = patch_wiki_log
+        log_path.write_text("# Log\n")
+        events_path = log_path.parent / "events.jsonl"
+        now = datetime.now(tz=timezone.utc).isoformat()
+        events_path.write_text(
+            json.dumps({
+                "ts": now,
+                "job": "executor",
+                "severity": "ERROR",
+                "event_code": "BROKER_AUTH_FAIL",
+                "message": "401 Unauthorized",
+            }) + "\n"
+        )
+
+        with patch("preflight._RESULTS_DIR", temp_results):
+            with patch("preflight._CONFIG_PATH", config_path):
+                with patch("preflight._WIKI_LOG", log_path):
+                    with patch("preflight._EVENTS_LOG", events_path):
+                        result = run_gates(
+                            skip_market_hours=True, skip_alpaca=True
+                        )
+
+        assert result.passed is False
+        assert result.new_buys_blocked is True
+        assert result.exits_allowed is False
+        assert result.hard_reasons
+        assert "BROKER_AUTH_FAIL" in result.reason
+
+    def test_run_gates_gate6_paper_never_soft(
+        self, patch_results_dir, patch_config_path, patch_wiki_log
+    ):
+        """Gate 6 non-paper URL is always hard — never weakened by split arming."""
+        temp_results = patch_results_dir
+        _write_passing_results(temp_results)
         config_path = patch_config_path
         config = {
             "paper": {
                 "api_key": "pk_test_123",
                 "api_secret": "sk_test_456",
-                "base_url": "https://paper-api.alpaca.markets",
+                "base_url": "https://api.alpaca.markets",  # live — hard fail
             }
         }
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(json.dumps(config))
+
+        log_path = patch_wiki_log
+        log_path.write_text("# Log\n")
+        events_path = log_path.parent / "events.jsonl"
+
+        with patch("preflight._RESULTS_DIR", temp_results):
+            with patch("preflight._CONFIG_PATH", config_path):
+                with patch("preflight._WIKI_LOG", log_path):
+                    with patch("preflight._EVENTS_LOG", events_path):
+                        result = run_gates(
+                            skip_market_hours=True, skip_alpaca=True
+                        )
+
+        assert result.passed is False
+        assert result.exits_allowed is False
+        assert result.new_buys_blocked is True
+        assert any("Gate 6" in r for r in result.hard_reasons)
+
+    def test_cli_exits_0_on_all_gates_pass(self, patch_results_dir, patch_config_path, patch_wiki_log):
+        """CLI exits with code 0 when all gates pass."""
+        temp_results = patch_results_dir
+        _write_passing_results(temp_results)
+        config_path = patch_config_path
+        _write_paper_config(config_path)
 
         # Create empty log (no alerts)
         log_path = patch_wiki_log
@@ -769,15 +929,7 @@ class TestRunGatesIntegration:
             (temp_results / f"backtest_{i}.json").write_text(json.dumps(result))
 
         config_path = patch_config_path
-        config = {
-            "paper": {
-                "api_key": "pk_test_123",
-                "api_secret": "sk_test_456",
-                "base_url": "https://paper-api.alpaca.markets",
-            }
-        }
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(config))
+        _write_paper_config(config_path)
 
         log_path = patch_wiki_log
         log_path.write_text("# Log\n")
@@ -806,7 +958,7 @@ class TestCLIArguments:
         """CLI accepts --skip-market-hours flag."""
         with patch("sys.argv", ["preflight", "--skip-market-hours", "--skip-alpaca"]):
             with patch("preflight.run_gates") as mock_run_gates:
-                mock_run_gates.return_value = (True, "")
+                mock_run_gates.return_value = PreflightResult(True, "")
                 with patch("sys.exit"):
                     from preflight import main
                     main()
@@ -818,7 +970,7 @@ class TestCLIArguments:
         """CLI accepts --skip-alpaca flag."""
         with patch("sys.argv", ["preflight", "--skip-alpaca"]):
             with patch("preflight.run_gates") as mock_run_gates:
-                mock_run_gates.return_value = (True, "")
+                mock_run_gates.return_value = PreflightResult(True, "")
                 with patch("sys.exit"):
                     from preflight import main
                     main()

@@ -343,17 +343,26 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
     # For close phase we want to allow after-hours/holiday runs for monitoring,
     # so treat close phase like --force for the market hours gate.
     effective_skip_market = args.force or (args.phase == "close")
-    passed, message = run_gates(
+    preflight = run_gates(
         skip_market_hours=effective_skip_market,
         skip_alpaca=args.dry_run,
     )
-    if message:
-        print(f"  {message}")
-    if not passed and not args.dry_run:
-        print("\n[ABORT] Preflight gates failed. Use --force to skip market-hours gate.")
+    if preflight.reason:
+        print(f"  {preflight.reason}")
+    # Hard fail (Gate 4 hard codes, gates 1–3/5/6, paper-mode): full abort.
+    # Soft Gate-4 alerts: continue so risk exits / prune still run; block buys later.
+    if not preflight.exits_allowed and not args.dry_run:
+        print("\n[ABORT] Preflight hard-fail. Use --force to skip market-hours gate.")
         ctx.ok = False
         ctx.metrics["error"] = "preflight failed"
         return 2
+    new_buys_blocked = bool(preflight.new_buys_blocked)
+    if new_buys_blocked and preflight.exits_allowed:
+        print(
+            "[PREFLIGHT] Soft alerts — new buys blocked; risk exits still allowed."
+        )
+        ctx.metrics["new_buys_blocked"] = True
+        ctx.metrics["preflight_soft"] = True
     print()
 
     # ── 2. Load champion ────────────────────────────────────────────────
@@ -601,6 +610,13 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
                 "held_missing": sorted(held_missing_bars),
                 "blocked_buys": [s.symbol for s in buy_signals],
             },
+        )
+        buy_signals = []
+    # Gate 4 soft arming: soft ops alerts block new buys only — never risk exits.
+    # (Hard preflight already aborted above; preflight.py already emitted the soft event.)
+    if new_buys_blocked and buy_signals:
+        print(
+            f"[PREFLIGHT] Blocking {len(buy_signals)} new buy(s) — soft Gate-4 alerts active"
         )
         buy_signals = []
     _raw_sells   = prune_signals + [s for s in champ_signals if s.action == "sell"] + off_sell_signals

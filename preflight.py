@@ -2,12 +2,40 @@
 """
 WaldoTrader Preflight — Auto-Arm Gate Checker
 
-All 6 gates must pass before the live scheduled cycle is permitted to run.
+All 6 gates must pass before the live scheduled cycle is fully armed.
 Call `run_gates()` programmatically, or run this script directly.
 
 Exit codes (when run as __main__):
-    0  — all gates pass
-    2  — one or more gates failed (descriptive message written to stderr)
+    0  — all gates pass (full arm: buys + exits)
+    2  — one or more gates failed (see PreflightResult for soft vs hard)
+
+## Gate 4 split arming (soft vs hard)
+
+Gate 4 alone no longer forces an all-or-nothing abort of `live_executor`.
+`run_gates()` returns a `PreflightResult` with:
+
+  - ``new_buys_blocked`` — True when soft Gate-4 alerts (or any hard fail) are active
+  - ``exits_allowed``    — False only on hard conditions (executor should full-abort)
+
+### Hard vs soft event-code table (Gate 4)
+
+| Condition / event_code     | Class | Arming effect                                      |
+|----------------------------|-------|----------------------------------------------------|
+| ``BROKER_AUTH_FAIL``       | HARD  | full abort — ``exits_allowed=False``               |
+| ``JOB_FAIL`` (non-echo)    | SOFT  | new buys blocked; risk exits still allowed         |
+| ``SOFT_HIGH_CRASH_RATE``   | SOFT  | new buys blocked; exits allowed                    |
+| ERROR / CRITICAL severity  | SOFT* | new buys blocked; exits allowed (*unless HARD code)|
+| ``status=ALERT`` (non-research) | SOFT | new buys blocked; exits allowed               |
+| activity.md ``[ALERT]`` / header ``status: ALERT`` | SOFT | new buys blocked; exits allowed |
+| research_loop SWEEP ALERT / backtest|sweep headers | ignored | (not an alert) |
+
+**Choice for HARD codes:** full-abort (not exits-only). Auth failure means order
+placement for sells is also untrustworthy — continuing the executor would only
+emit failed broker calls. Soft path is the opposite: keep evaluating regime /
+signals / prune so open risk can still exit.
+
+**Gates 1–3, 5, 6:** non-Gate-4 failures remain hard (full abort). Gate 6
+(paper-only) is never weakened — a non-paper ``base_url`` always hard-fails.
 """
 
 from __future__ import annotations
@@ -17,6 +45,7 @@ import math
 import re
 import statistics
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -44,6 +73,43 @@ _MIN_SHARPE = 0.5
 
 # Gate 4 alert window in days
 _ALERT_WINDOW_DAYS = 3
+
+# Event codes that always count as Gate-4 alerts even without ERROR severity.
+# (Arming class is separate — see _GATE4_HARD_CODES.)
+_GATE4_ALERT_CODES = frozenset({
+    "BROKER_AUTH_FAIL",
+    "JOB_FAIL",
+    "PREFLIGHT_FAIL",
+    "SOFT_HIGH_CRASH_RATE",
+})
+
+# HARD arming codes: full-abort the executor (exits_allowed=False).
+# Soft path blocks new buys only. See module docstring table.
+_GATE4_HARD_CODES = frozenset({
+    "BROKER_AUTH_FAIL",
+})
+
+
+@dataclass(frozen=True)
+class PreflightResult:
+    """Aggregate preflight outcome with split arming flags.
+
+    ``passed`` is True only when every enabled gate is fully clear (no soft,
+    no hard issues). Soft Gate-4 alerts alone yield ``passed=False`` with
+    ``exits_allowed=True`` and ``new_buys_blocked=True``.
+    """
+
+    passed: bool
+    reason: str
+    new_buys_blocked: bool = False
+    exits_allowed: bool = True
+    hard_reasons: tuple[str, ...] = field(default_factory=tuple)
+    soft_reasons: tuple[str, ...] = field(default_factory=tuple)
+
+    def __iter__(self):
+        """Unpack as ``(passed, reason)`` for older call sites."""
+        yield self.passed
+        yield self.reason
 
 
 # ---------------------------------------------------------------------------
@@ -200,28 +266,28 @@ def gate3_alpaca_active() -> tuple[bool, str]:
         return (False, f"Gate 3 FAIL: Alpaca API error — {exc}")
 
 
-def gate4_no_recent_alerts() -> tuple[bool, str]:
-    """Gate 4 — No recent ops alerts in events.jsonl or activity.md (last N days).
+def _classify_gate4_hit(code: str) -> str:
+    """Return ``\"hard\"`` or ``\"soft\"`` for a Gate-4 alert event_code."""
+    if code in _GATE4_HARD_CODES:
+        return "hard"
+    return "soft"
 
-    Checks (in order):
-      1. logs/events.jsonl — ERROR/CRITICAL severity, or SWEEP_SUMMARY with
-         metrics.status == ALERT, or event_code in the hard-alert set
-      2. logs/activity.md — header lines with status: ALERT, or body [ALERT] tags
+
+def gate4_collect_alerts() -> tuple[list[str], list[str]]:
+    """Scan events.jsonl + activity.md; return (soft_hits, hard_hits).
+
+    Soft hits arm ``new_buys_blocked`` only. Hard hits force full preflight abort
+    (``exits_allowed=False``). See module docstring for the code table.
     """
     from datetime import timedelta
 
     now = datetime.now(tz=timezone.utc)
     window_start = (now - timedelta(days=_ALERT_WINDOW_DAYS)).date()
-    alert_hits: list[str] = []
+    soft_hits: list[str] = []
+    hard_hits: list[str] = []
 
     # --- 1. Structured events spine ---
     if _EVENTS_LOG.exists():
-        hard_codes = {
-            "BROKER_AUTH_FAIL",
-            "JOB_FAIL",
-            "PREFLIGHT_FAIL",
-            "SOFT_HIGH_CRASH_RATE",
-        }
         try:
             with open(_EVENTS_LOG, "r", encoding="utf-8") as fh:
                 for line in fh:
@@ -258,11 +324,10 @@ def gate4_no_recent_alerts() -> tuple[bool, str]:
                         continue
                     # Do not latch on the executor's own "preflight failed" abort echo.
                     # live_executor.py sets ctx.metrics["error"] = "preflight failed" and
-                    # returns without raising when a prior Gate 4 run failed; job_context()
-                    # then emits a JOB_FAIL (job="executor", severity=ERROR) for that abort.
-                    # Counting that JOB_FAIL here re-arms Gate 4 on its own past failure —
-                    # a self-reinforcing latch that never clears within the alert window
-                    # even after the original underlying condition resolves (2026-07-17).
+                    # returns without raising when a prior hard preflight run failed;
+                    # job_context() then emits a JOB_FAIL (job="executor", severity=ERROR)
+                    # for that abort. Counting that JOB_FAIL here re-arms Gate 4 on its
+                    # own past failure — a self-reinforcing latch (2026-07-17).
                     if code == "JOB_FAIL" and "preflight failed" in str(
                         rec.get("message", "")
                     ).lower():
@@ -278,17 +343,21 @@ def gate4_no_recent_alerts() -> tuple[bool, str]:
 
                     is_alert = (
                         sev in ("ERROR", "CRITICAL")
-                        or code in hard_codes
+                        or code in _GATE4_ALERT_CODES
                         or (code == "SWEEP_SUMMARY" and status == "ALERT")
                         or status == "ALERT"
                     )
                     if is_alert:
                         msg = rec.get("message") or code
-                        alert_hits.append(f"event:{code}:{msg}"[:120])
+                        hit = f"event:{code}:{msg}"[:120]
+                        if _classify_gate4_hit(code) == "hard":
+                            hard_hits.append(hit)
+                        else:
+                            soft_hits.append(hit)
         except OSError:
             pass
 
-    # --- 2. Human activity log (fallback / dual channel) ---
+    # --- 2. Human activity log (fallback / dual channel) — always SOFT ---
     if _WIKI_LOG.exists():
         try:
             text = _WIKI_LOG.read_text(encoding="utf-8")
@@ -319,17 +388,31 @@ def gate4_no_recent_alerts() -> tuple[bool, str]:
                 if current_section_in_window and re.search(
                     r"status:\s*ALERT", line, re.IGNORECASE
                 ):
-                    alert_hits.append(line.strip()[:120])
+                    soft_hits.append(line.strip()[:120])
             elif current_section_in_window and "[ALERT]" in line:
-                alert_hits.append(line.strip()[:120])
+                soft_hits.append(line.strip()[:120])
 
+    return soft_hits, hard_hits
+
+
+def gate4_no_recent_alerts() -> tuple[bool, str]:
+    """Gate 4 — No recent ops alerts in events.jsonl or activity.md (last N days).
+
+    Returns (passed, reason) where passed=False if any soft OR hard alert is present.
+    Prefer ``gate4_collect_alerts()`` + ``run_gates()`` for split arming flags.
+    """
+    soft_hits, hard_hits = gate4_collect_alerts()
+    alert_hits = hard_hits + soft_hits
     if not alert_hits:
         return (True, "")
     preview = "; ".join(alert_hits[:3])
+    n_hard = len(hard_hits)
+    n_soft = len(soft_hits)
+    class_note = f" (hard={n_hard}, soft={n_soft})"
     return (
         False,
         f"Gate 4 FAIL: {len(alert_hits)} alert(s) in last {_ALERT_WINDOW_DAYS} days "
-        f"of trader ops log — {preview}",
+        f"of trader ops log{class_note} — {preview}",
     )
 
 
@@ -381,7 +464,7 @@ def run_gates(
     *,
     skip_market_hours: bool = False,
     skip_alpaca: bool = False,
-) -> tuple[bool, str]:
+) -> PreflightResult:
     """
     Run all 6 auto-arm gates.
 
@@ -394,43 +477,80 @@ def run_gates(
 
     Returns
     -------
-    (passed, reason)
-        passed=True means all enabled gates passed.
-        reason is an empty string on success, or a newline-joined list of
-        failure messages on failure.
+    PreflightResult
+        ``passed`` is True only when every enabled gate is fully clear.
+        Soft Gate-4 alerts alone: ``passed=False``, ``exits_allowed=True``,
+        ``new_buys_blocked=True`` so the executor can still run risk exits.
+        Hard failures (Gate 4 hard codes, or gates 1–3/5/6): ``exits_allowed=False``.
+        Unpacks as ``(passed, reason)`` for older call sites.
     """
     results = _load_results_robust()
 
-    gates: list[tuple[str, tuple[bool, str]]] = [
+    hard_reasons: list[str] = []
+    soft_reasons: list[str] = []
+
+    # Gates 1–3, 5, 6: non-Gate-4 failures remain hard (full abort).
+    for name, (ok, reason) in (
         ("gate1", gate1_backtest_quality(results)),
         ("gate2", gate2_trade_count_stability(results)),
-    ]
+    ):
+        if not ok:
+            hard_reasons.append(reason)
 
     if not skip_alpaca:
-        gates.append(("gate3", gate3_alpaca_active()))
-    else:
-        gates.append(("gate3", (True, "")))  # skipped → treat as passing
+        ok3, reason3 = gate3_alpaca_active()
+        if not ok3:
+            hard_reasons.append(reason3)
 
-    gates.append(("gate4", gate4_no_recent_alerts()))
+    # Gate 4 — split soft vs hard alert hits (single scan)
+    soft_hits, hard_hits = gate4_collect_alerts()
+    if soft_hits or hard_hits:
+        alert_hits = hard_hits + soft_hits
+        preview = "; ".join(alert_hits[:3])
+        g4_reason = (
+            f"Gate 4 FAIL: {len(alert_hits)} alert(s) in last {_ALERT_WINDOW_DAYS} days "
+            f"of trader ops log (hard={len(hard_hits)}, soft={len(soft_hits)}) — {preview}"
+        )
+        if hard_hits:
+            hard_reasons.append(g4_reason)
+        if soft_hits and not hard_hits:
+            soft_reasons.append(g4_reason)
+        elif soft_hits and hard_hits:
+            # Hard already carries the combined summary; note soft count only in metrics.
+            pass
 
     if not skip_market_hours:
-        gates.append(("gate5", gate5_market_hours()))
-    else:
-        gates.append(("gate5", (True, "")))  # skipped → treat as passing
+        ok5, reason5 = gate5_market_hours()
+        if not ok5:
+            hard_reasons.append(reason5)
 
-    gates.append(("gate6", gate6_paper_mode_confirmed()))
+    # Gate 6 paper-only — never weakened
+    ok6, reason6 = gate6_paper_mode_confirmed()
+    if not ok6:
+        hard_reasons.append(reason6)
 
-    failures = [reason for _name, (passed, reason) in gates if not passed]
+    all_failures = hard_reasons + soft_reasons
+    exits_allowed = len(hard_reasons) == 0
+    new_buys_blocked = bool(all_failures)  # any soft or hard issue blocks new buys
+    passed = len(all_failures) == 0
+    reason = "\n".join(all_failures)
 
     try:
         from logging_utils import emit_event
-        if failures:
+        if all_failures:
             emit_event(
                 "PREFLIGHT_FAIL",
                 job="preflight",
-                severity="ERROR",
-                message="; ".join(failures)[:500],
-                metrics={"gates_failed": len(failures)},
+                severity="ERROR" if not exits_allowed else "WARN",
+                message=reason[:500],
+                metrics={
+                    "gates_failed": len(all_failures),
+                    "new_buys_blocked": new_buys_blocked,
+                    "exits_allowed": exits_allowed,
+                    "soft_only": exits_allowed and new_buys_blocked,
+                    "n_hard": len(hard_reasons),
+                    "n_soft": len(soft_reasons),
+                },
             )
         else:
             emit_event(
@@ -442,9 +562,14 @@ def run_gates(
     except Exception:
         pass
 
-    if failures:
-        return (False, "\n".join(failures))
-    return (True, "")
+    return PreflightResult(
+        passed=passed,
+        reason=reason,
+        new_buys_blocked=new_buys_blocked,
+        exits_allowed=exits_allowed,
+        hard_reasons=tuple(hard_reasons),
+        soft_reasons=tuple(soft_reasons),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -467,17 +592,25 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    passed, reason = run_gates(
+    result = run_gates(
         skip_market_hours=args.skip_market_hours,
         skip_alpaca=args.skip_alpaca,
     )
 
-    if passed:
+    if result.passed:
         print("PREFLIGHT OK — all gates passed. Auto-arm permitted.")
         sys.exit(0)
+    elif result.exits_allowed:
+        print(
+            "PREFLIGHT SOFT FAIL — new buys blocked; risk exits still allowed.",
+            file=sys.stderr,
+        )
+        for line in result.reason.splitlines():
+            print(f"  {line}", file=sys.stderr)
+        sys.exit(2)
     else:
-        print("PREFLIGHT FAILED — auto-arm blocked.", file=sys.stderr)
-        for line in reason.splitlines():
+        print("PREFLIGHT FAILED — auto-arm blocked (hard).", file=sys.stderr)
+        for line in result.reason.splitlines():
             print(f"  {line}", file=sys.stderr)
         sys.exit(2)
 
