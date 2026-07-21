@@ -149,8 +149,58 @@ if _tool_enabled("get_portfolio_history"):
         return adapter.get_portfolio_history(period, timeframe)
 
 
-if __name__ == "__main__":
+def _cli_main(argv: list[str] | None = None) -> None:
+    """CLI entry: --help / --list-tools dry paths, otherwise start MCP stdio server."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(
+        prog="python -m broker_mcp.server",
+        description=(
+            "Generic Broker MCP server (Phase 1: Alpaca paper). "
+            "Speaks MCP over stdio for Claude Desktop / Cursor / inspector."
+        ),
+    )
+    parser.add_argument(
+        "--list-tools",
+        action="store_true",
+        help="Print enabled tool names and exit (no broker credentials required).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Same as --list-tools: validate import path without starting stdio server.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.list_tools or args.dry_run:
+        # Tools are registered as mcp tools when this module loaded.
+        names = sorted(DEFAULT_CONFIG.enabled_toolsets)
+        tool_names = [
+            n
+            for n, s in {
+                "get_account_info": "account",
+                "get_positions": "positions",
+                "submit_market_order": "orders",
+                "is_market_open": "market",
+                "get_portfolio_history": "market",
+            }.items()
+            if s in names
+        ]
+        print("Generic Broker MCP (Alpaca paper MVP)")
+        print(f"Enabled toolsets: {DEFAULT_CONFIG.enabled_toolsets}")
+        print("Tools:")
+        for t in tool_names:
+            print(f"  - {t}")
+        print("Start server (stdio): python -m broker_mcp.server")
+        sys.exit(0)
+
+    logging.basicConfig(level=logging.INFO)
     logger.info("Starting Generic Broker MCP Server (Alpaca paper MVP)...")
     logger.info(f"Enabled toolsets: {DEFAULT_CONFIG.enabled_toolsets}")
     logger.info("Use an MCP client (Claude, Cursor, inspector) to connect via stdio.")
     mcp.run()
+
+
+if __name__ == "__main__":
+    _cli_main()

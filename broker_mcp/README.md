@@ -8,10 +8,22 @@ Unified MCP server exposing normalized brokerage tools.
 
 ```bash
 # From the WaldoTrader directory (after installing deps)
+# Dry check (no credentials, no stdio hang):
+python -m broker_mcp.server --help
+python -m broker_mcp.server --list-tools
+
+# MCP stdio server (for a real client):
 python -m broker_mcp.server
 ```
 
 The server speaks MCP over stdio. Connect it from Claude Desktop, Cursor, VS Code + Copilot, or the MCP Inspector.
+
+### Phase 1 acceptance checklist
+
+- [x] `python -m broker_mcp.server --help` works (does not start stdio server)
+- [x] At least one tool callable in test/mock mode (`broker_mcp/tests`)
+- [x] This README has MCP client config snippet (below)
+- [x] No live secrets committed under `broker_mcp/`
 
 ### Claude Desktop example config
 
