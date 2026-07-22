@@ -7,8 +7,9 @@ Used by adapters, the MCP server tools, and Trader's state reader.
 Using dataclasses for simplicity (no extra runtime dep).
 """
 
-from dataclasses import dataclass, field
-from typing import Optional
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 
 @dataclass
@@ -19,9 +20,9 @@ class AccountInfo:
     portfolio_value: float
     currency: str = "USD"
     non_marginable_buying_power: float = 0.0
-    last_updated: Optional[str] = None
+    last_updated: str | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return {
             "status": self.status,
             "cash": self.cash,
@@ -42,7 +43,7 @@ class Position:
     unrealized_pl: float
     side: str = ""
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return {
             "symbol": self.symbol,
             "qty": self.qty,
@@ -60,9 +61,9 @@ class OrderResult:
     qty: str
     side: str
     status: str
-    submitted_at: Optional[str] = None
+    submitted_at: str | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return {
             "order_id": self.order_id,
             "symbol": self.symbol,
@@ -70,4 +71,42 @@ class OrderResult:
             "side": self.side,
             "status": self.status,
             "submitted_at": self.submitted_at,
+        }
+
+
+@dataclass
+class MarketBar:
+    """Normalized OHLCV bar for historical market data."""
+
+    symbol: str
+    date: str  # YYYY-MM-DD (or ISO timestamp for intraday)
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "symbol": self.symbol,
+            "date": self.date,
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+            "volume": self.volume,
+        }
+
+
+@dataclass
+class PortfolioHistoryPoint:
+    """Single equity snapshot in a portfolio history series."""
+
+    date: str  # YYYY-MM-DD
+    value: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "date": self.date,
+            "value": self.value,
         }

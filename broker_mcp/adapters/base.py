@@ -4,22 +4,18 @@ Base adapter interface for the Generic Broker MCP Socket.
 Defines the common contract that all broker adapters must implement.
 This enables the MCP server to present a normalized tool surface
 regardless of the underlying brokerage (Alpaca, IBKR, Schwab, etc.).
-
-Phase 2 will expand this with Pydantic models, multi-broker config,
-and proper abstraction.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any
 
-from . import models  # our normalized dataclasses
+from . import models
 
 
 class BrokerAdapter(ABC):
     """Abstract base class for broker adapters.
 
     All concrete adapters (AlpacaAdapter, etc.) must implement these methods
-    and return data in the normalized shapes (or their .to_dict() form).
+    and return data in the normalized model shapes (callers may use .to_dict()).
     """
 
     @abstractmethod
@@ -45,6 +41,15 @@ class BrokerAdapter(ABC):
         ...
 
     @abstractmethod
-    def get_portfolio_history(self, period: str = "1M", timeframe: str = "1D") -> list[dict]:
-        """Return normalized portfolio equity history (list of dicts for simplicity)."""
+    def get_portfolio_history(
+        self, period: str = "1M", timeframe: str = "1D"
+    ) -> list[models.PortfolioHistoryPoint]:
+        """Return normalized portfolio equity history."""
+        ...
+
+    @abstractmethod
+    def get_market_bars(
+        self, symbol: str, timeframe: str = "1D", limit: int = 100
+    ) -> list[models.MarketBar]:
+        """Return normalized historical OHLCV bars for a symbol."""
         ...

@@ -10,7 +10,6 @@ import pytest
 import asyncio
 
 from broker_mcp.client import BrokerMCPClient
-from broker_mcp.models import AccountInfo, Position
 
 
 def test_direct_path_get_status():

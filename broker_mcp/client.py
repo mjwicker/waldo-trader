@@ -21,14 +21,12 @@ This provides the optional path mentioned in the plan.
 import asyncio
 import json
 import os
-from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import TextContent
 
-from .adapters.alpaca import AlpacaAdapter  # for direct path
 from .server import get_adapter as get_direct_adapter
 
 
@@ -46,6 +44,12 @@ class BrokerMCPClient:
             # Direct efficient path (recommended inside Trader)
             self._adapter = get_direct_adapter(broker_name)
 
+    def _require_adapter(self):
+        """Return direct adapter or raise if MCP-only mode."""
+        if self._adapter is None:
+            raise RuntimeError("Direct adapter unavailable (use_mcp=True or not initialized)")
+        return self._adapter
+
     async def _get_mcp_session(self):
         """Lazy MCP client session with proper context management (T-MCP aligned)."""
         if self._session is None:
@@ -61,14 +65,20 @@ class BrokerMCPClient:
             await self._session.initialize()
         return self._session
 
-    async def _call_tool_with_timeout(self, tool_name: str, arguments: dict = None, timeout_s: int = 30):
+    async def _call_tool_with_timeout(
+        self,
+        tool_name: str,
+        arguments: dict[str, object] | None = None,
+        timeout_s: int = 30,
+    ) -> Any:
         """Call tool with timeout, mirroring T-MCP-DESIGN-1 subprocess patterns."""
         import threading
-        session = await self._get_mcp_session()
-        result = None
-        error = None
 
-        def do_call():
+        session = await self._get_mcp_session()
+        result: Any = None
+        error: BaseException | None = None
+
+        def do_call() -> None:
             nonlocal result, error
             try:
                 coro = session.call_tool(tool_name, arguments or {})
@@ -126,16 +136,17 @@ class BrokerMCPClient:
         """Get combined account + positions (like old state_reader)."""
         if self.use_mcp:
             return asyncio.run(self._get_status_mcp())
-        else:
-            info = self._adapter.get_account_info()
-            positions = self._adapter.get_positions()
-            return {
-                "account": info,
-                "positions": [p.to_dict() for p in positions],
-                "position_count": len(positions),
-            }
+        adapter = self._require_adapter()
+        info = adapter.get_account_info()
+        positions = adapter.get_positions()
+        account = info.to_dict() if hasattr(info, "to_dict") else info
+        return {
+            "account": account,
+            "positions": [p.to_dict() for p in positions],
+            "position_count": len(positions),
+        }
 
-    async def _get_status_mcp(self) -> dict:
+    async def _get_status_mcp(self) -> dict[str, Any]:
         account_res = await self._call_tool_with_timeout("get_account_info")
         positions_res = await self._call_tool_with_timeout("get_positions")
 
@@ -145,13 +156,13 @@ class BrokerMCPClient:
         return {
             "account": account,
             "positions": positions,
-            "position_count": len(positions),
+            "position_count": len(positions) if isinstance(positions, list) else 0,
         }
 
     def is_market_open(self) -> bool:
         if self.use_mcp:
             return asyncio.run(self._is_market_open_mcp())
-        return self._adapter.is_market_open()
+        return bool(self._require_adapter().is_market_open())
 
     async def _is_market_open_mcp(self) -> bool:
         res = await self._call_tool_with_timeout("is_market_open")
@@ -162,18 +173,31 @@ class BrokerMCPClient:
             return parsed.lower() == "true"
         return bool(parsed)
 
-    def get_portfolio_history(self, period: str = "1M", timeframe: str = "1D") -> list[dict]:
+    def get_portfolio_history(
+        self, period: str = "1M", timeframe: str = "1D"
+    ) -> list[dict[str, object]]:
         if self.use_mcp:
             return asyncio.run(self._get_portfolio_history_mcp(period, timeframe))
-        return self._adapter.get_portfolio_history(period, timeframe)
+        history = self._require_adapter().get_portfolio_history(period, timeframe)
+        out: list[dict[str, object]] = []
+        for p in history:
+            if hasattr(p, "to_dict"):
+                out.append(p.to_dict())
+            elif isinstance(p, dict):
+                out.append(cast(dict[str, object], p))
+        return out
 
-    async def _get_portfolio_history_mcp(self, period: str, timeframe: str) -> list[dict]:
+    async def _get_portfolio_history_mcp(
+        self, period: str, timeframe: str
+    ) -> list[dict[str, object]]:
         res = await self._call_tool_with_timeout(
             "get_portfolio_history",
-            {"period": period, "timeframe": timeframe}
+            {"period": period, "timeframe": timeframe},
         )
         parsed = self._parse_tool_result(res) or []
-        return parsed if isinstance(parsed, list) else []
+        if not isinstance(parsed, list):
+            return []
+        return [cast(dict[str, object], item) for item in parsed if isinstance(item, dict)]
 
 
 # Sync helper for state_reader

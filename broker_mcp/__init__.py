@@ -16,4 +16,4 @@ Or with uvx / Claude Desktop config pointing to the entrypoint.
 See plan.md for full phased roadmap.
 """
 
-__version__ = "0.1.0-phase1"
+__version__ = "0.2.0-phase2"
