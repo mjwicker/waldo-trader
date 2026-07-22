@@ -609,6 +609,17 @@ class ResearchLoop:
                                 clamped = max(1.02, clamped)
                             elif k == "exit_cooldown_days":
                                 clamped = max(3, int(clamped))
+                            elif k == "fast_ma":
+                                clamped = max(self._FAST_MA_FLOOR, int(clamped))
+                            elif k == "slow_ma":
+                                clamped = max(self._SLOW_MA_FLOOR, int(clamped))
+                            elif k == "momentum_period":
+                                clamped = max(self._MOMENTUM_PERIOD_FLOOR, int(clamped))
+                        elif strategy_for_floor == "mean_reversion":
+                            if k == "bb_length":
+                                clamped = max(self._BB_LENGTH_FLOOR, int(clamped))
+                            elif k == "bb_std":
+                                clamped = max(self._BB_STD_FLOOR, clamped)
                         if base_val == 0:
                             break  # can't meaningfully dedup against zero
                         if abs(clamped - base_val) / abs(base_val) >= 0.05:
@@ -630,6 +641,28 @@ class ResearchLoop:
             if "exit_cooldown_days" in changes:
                 # int floor of 3 days prevents whipsaw-driven trade explosion
                 changes["exit_cooldown_days"] = max(3, int(changes["exit_cooldown_days"]))
+            if "fast_ma" in changes:
+                changes["fast_ma"] = max(self._FAST_MA_FLOOR, int(changes["fast_ma"]))
+            if "momentum_period" in changes:
+                changes["momentum_period"] = max(
+                    self._MOMENTUM_PERIOD_FLOOR, int(changes["momentum_period"])
+                )
+            if "slow_ma" in changes:
+                # Applied LAST (after fast_ma settles above) so the ratio
+                # relationship is checked against the final fast_ma value,
+                # not a pre-floor one.
+                min_slow = max(
+                    self._SLOW_MA_FLOOR,
+                    int(changes.get("fast_ma", 0) * self._SLOW_MA_FAST_MA_RATIO),
+                )
+                changes["slow_ma"] = max(min_slow, int(changes["slow_ma"]))
+        elif strategy == "mean_reversion":
+            # Same trade-frequency exposure as the momentum floors above —
+            # bb_length/bb_std gate how often the Bollinger-band signal fires.
+            if "bb_length" in changes:
+                changes["bb_length"] = max(self._BB_LENGTH_FLOOR, int(changes["bb_length"]))
+            if "bb_std" in changes:
+                changes["bb_std"] = max(self._BB_STD_FLOOR, changes["bb_std"])
 
         mutated["name"] = f"{variant.get('name', 'variant')}_{iteration}"
         return mutated
@@ -975,8 +1008,12 @@ class ResearchLoop:
             # Post-PDT-removal (Alpaca paper, June 4 2026): short stop/take-profit values
             # and tighter BB bands are now included.  These were previously avoided because
             # the 4-trades-in-5-days PDT simulation penalised high-frequency roundtrips.
-            # The 200-trades/run sanity guard still applies — any variant that fires
-            # more than 200 trades will be caught by _validate_trade_count() and marked crash.
+            # The 200-trades/run sanity guard still applies as a post-hoc backstop —
+            # any variant that fires more than 200 trades is caught by
+            # _validate_trade_count() and marked crash. Structural pre-dispatch floors
+            # on bb_length/bb_std (see _BB_LENGTH_FLOOR/_BB_STD_FLOOR, applied in
+            # _mutate_variant) now also stop degenerate values before a backtest runs
+            # at all (TR-PARAM-BOUNDS-1, 2026-07-20).
             rsi_oversold_range = [20, 25, 30, 35, 40, 45]
             bb_length_range = [10, 15, 20]          # shorter periods → faster reversion signal
             bb_std_range = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
@@ -1161,6 +1198,28 @@ class ResearchLoop:
     # -100% returns that are only found during post-analysis.
     _HARD_SANITY_TRADE_BOUND = 200
 
+    # ── Structural mutation floors (TR-PARAM-BOUNDS-1, 2026-07-20) ──────────
+    # Pre-dispatch floors on the parameters that actually drive trade
+    # frequency.  Root-caused from the 2026-07-19 momentum sweep (67% crash
+    # rate on the hard sanity bound above, observed counts up to 4,793
+    # trades): min_momentum/exit_cooldown_days were already floored, but
+    # fast_ma/slow_ma/momentum_period were not — a mutation that lands
+    # fast_ma at 1-2 makes the crossover fire almost every bar.
+    #
+    # Values checked against results/current_champion.json (2026-07-21):
+    # live momentum champion is fast_ma=41, slow_ma=115, momentum_period=28.
+    # Every floor below sits far under those numbers, so the floors constrain
+    # only degenerate mutations — they cannot clip the known-good champion.
+    _FAST_MA_FLOOR = 3
+    _SLOW_MA_FLOOR = 10
+    _SLOW_MA_FAST_MA_RATIO = 2.0  # slow_ma must be >= fast_ma * ratio
+    _MOMENTUM_PERIOD_FLOOR = 5
+    # Mean-reversion side has the same exposure (see grid comment near the
+    # mean-reversion variant generator) — bb_length/bb_std gate how often
+    # the Bollinger-band signal fires.
+    _BB_LENGTH_FLOOR = 5
+    _BB_STD_FLOOR = 0.5
+
     def _validate_trade_count(self, result: Dict) -> str:
         """
         Validate trade count is within acceptable bounds.
@@ -1207,6 +1266,77 @@ class ResearchLoop:
                 f"Run ID: {result.get('run_id', 'unknown')}"
             )
             raise AssertionError(error_msg)
+
+        return ""
+
+    def _validate_params_pre_dispatch(self, variant: Dict[str, Any]) -> str:
+        """
+        Pure-arithmetic re-check of a variant's final 'changes' dict against the
+        same structural floors _mutate_variant enforces (TR-PARAM-BOUNDS-1).
+
+        No backtest is run here. This exists as defense-in-depth so a variant
+        that reaches _run_single_iteration with a floor-violating param — e.g.
+        one loaded straight from variants/*.json rather than produced by
+        _mutate_variant, or a floor added here later but missed there — is
+        rejected before a full backtest burns 8-10s, instead of relying solely
+        on the post-hoc _validate_trade_count() check after the backtest
+        completes.  _validate_trade_count remains unchanged as the final
+        backstop; this only shifts the common case earlier.
+
+        Args:
+            variant: Variant dict with 'strategy' and 'changes' keys.
+
+        Returns:
+            str: Always "" (pass) — mirrors _validate_trade_count's contract.
+
+        Raises:
+            AssertionError: If a structural floor is violated.
+        """
+        strategy = variant.get("strategy", "")
+        changes = variant.get("changes", {})
+
+        if strategy == "momentum":
+            fast_ma = changes.get("fast_ma")
+            slow_ma = changes.get("slow_ma")
+            momentum_period = changes.get("momentum_period")
+
+            if fast_ma is not None and fast_ma < self._FAST_MA_FLOOR:
+                raise AssertionError(
+                    f"fast_ma={fast_ma} below structural floor {self._FAST_MA_FLOOR}"
+                )
+            if slow_ma is not None and slow_ma < self._SLOW_MA_FLOOR:
+                raise AssertionError(
+                    f"slow_ma={slow_ma} below structural floor {self._SLOW_MA_FLOOR}"
+                )
+            if (
+                fast_ma is not None
+                and slow_ma is not None
+                and slow_ma < fast_ma * self._SLOW_MA_FAST_MA_RATIO
+            ):
+                raise AssertionError(
+                    f"slow_ma={slow_ma} below required ratio "
+                    f"({self._SLOW_MA_FAST_MA_RATIO}x fast_ma={fast_ma})"
+                )
+            if (
+                momentum_period is not None
+                and momentum_period < self._MOMENTUM_PERIOD_FLOOR
+            ):
+                raise AssertionError(
+                    f"momentum_period={momentum_period} below structural floor "
+                    f"{self._MOMENTUM_PERIOD_FLOOR}"
+                )
+        elif strategy == "mean_reversion":
+            bb_length = changes.get("bb_length")
+            bb_std = changes.get("bb_std")
+
+            if bb_length is not None and bb_length < self._BB_LENGTH_FLOOR:
+                raise AssertionError(
+                    f"bb_length={bb_length} below structural floor {self._BB_LENGTH_FLOOR}"
+                )
+            if bb_std is not None and bb_std < self._BB_STD_FLOOR:
+                raise AssertionError(
+                    f"bb_std={bb_std} below structural floor {self._BB_STD_FLOOR}"
+                )
 
         return ""
 
@@ -1261,6 +1391,28 @@ class ResearchLoop:
     def _run_single_iteration(self, variant: Dict, iteration: int) -> Dict:
         """Run a single backtest iteration."""
         run_id = f"{variant.get('name', 'unknown')}_{iteration}_{uuid.uuid4().hex[:6]}"
+
+        # Pre-dispatch structural floor check (TR-PARAM-BOUNDS-1) — pure
+        # arithmetic, no backtest.  Rejects the same class of degenerate
+        # params _validate_trade_count would eventually catch, but before a
+        # full backtest is run.  Reuses the "crash" status (rather than a new
+        # "rejected" status) so it participates in the existing crash-count /
+        # ALERT / BT_CRASH aggregation paths unchanged; the "Pre-dispatch
+        # rejection:" error prefix keeps it distinguishable in logs/index rows.
+        try:
+            self._validate_params_pre_dispatch(variant)
+        except AssertionError as e:
+            elapsed = 0.0
+            result = {
+                "run_id": run_id,
+                "strategy": variant.get("strategy", ""),
+                "status": "crash",
+                "error": f"Pre-dispatch rejection: {e}",
+                "elapsed_seconds": elapsed,
+                "num_trades": 0,
+            }
+            print(f"  → Rejected {run_id} pre-dispatch: {e}")
+            return result
 
         print(f"  → Running {run_id}...")
         start_time = time.time()
