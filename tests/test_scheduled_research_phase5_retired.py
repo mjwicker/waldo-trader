@@ -84,7 +84,13 @@ class TestScheduledResearchPhase5Retired:
 
     @pytest.mark.slow
     def test_rebalancer_phase_marked_retired_not_executed(self, temp_logs_dir):
-        """Verify Phase 5 (rebalancer) is marked as 'retired' and not executed."""
+        """Verify Phase 5 (research_loop) runs real backtests instead of retired rebalancer.
+
+        Phase 5 was repurposed from a retired rebalancer into a live ResearchLoop
+        phase.  It should produce a ``research_loop`` entry in the phase summary
+        with a real status (``completed``, ``partial_failure``, or ``failed``),
+        not the old ``rebalancer`` / ``retired`` pair.
+        """
         mock_state = {
             "alpaca": {"status": "connected"},
             "logs": {"total_experiments_count": 5}
@@ -127,21 +133,20 @@ class TestScheduledResearchPhase5Retired:
                             with open(saved_summaries[0]) as f:
                                 summary = json.load(f)
 
-                            # Verify Phase 5 exists and is marked as retired
+                            # Verify Phase 5 exists as research_loop with a real status
                             assert "phases" in summary, "Summary must contain phases list"
                             phases = summary["phases"]
 
-                            # Find the rebalancer phase
-                            rebalancer_phase = None
+                            # Find the research_loop phase (was: rebalancer, repurposed)
+                            phase5 = None
                             for phase in phases:
-                                if phase.get("phase") == "rebalancer":
-                                    rebalancer_phase = phase
+                                if phase.get("phase") == "research_loop":
+                                    phase5 = phase
                                     break
 
-                            assert rebalancer_phase is not None, "Rebalancer phase must exist in summary"
-                            assert rebalancer_phase["status"] == "retired", "Rebalancer phase must be marked as 'retired'"
-                            assert "rebalancer phase retired" in rebalancer_phase.get("notes", ""), \
-                                "Rebalancer phase notes must indicate retirement"
+                            assert phase5 is not None, "research_loop phase must exist in summary"
+                            assert phase5["status"] in ("completed", "partial_failure", "failed"), \
+                                f"research_loop must have a real status, got {phase5['status']!r}"
 
     def test_research_director_not_imported(self):
         """Verify ResearchDirector is not imported in scheduled_research module."""
@@ -158,7 +163,7 @@ class TestScheduledResearchPhase5Retired:
 
     @pytest.mark.slow
     def test_all_phases_present_in_summary(self, temp_logs_dir):
-        """Verify all 5 phases are present in the cycle summary (Phase 5 as 'retired')."""
+        """Verify all 5 phases are present in the cycle summary (Phase 5 = research_loop)."""
         mock_state = {
             "alpaca": {"status": "connected"},
             "logs": {"total_experiments_count": 1}
@@ -210,7 +215,7 @@ class TestScheduledResearchPhase5Retired:
                                 "financial_research",
                                 "coding_agent",
                                 "experiment_runner",
-                                "rebalancer"
+                                "research_loop"
                             ]
 
                             assert phase_names == expected_phases, \
