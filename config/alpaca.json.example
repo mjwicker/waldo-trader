@@ -1,0 +1,6 @@
+{
+  "key_id": "PAPER_API_KEY_ID",
+  "secret_key": "PAPER_API_SECRET_KEY",
+  "base_url": "https://paper-api.alpaca.markets",
+  "paper": true
+}

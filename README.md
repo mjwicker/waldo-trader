@@ -1,38 +1,108 @@
-# AI Trading Sandbox (Research Project)
+# Waldo Trader
 
-**Purpose**: Test the "crazy idea" of multi-agent auto-research (Karpathy-style) for algorithmic trading strategies. Pure paper-trading mode only for now.
+**Multi-agent paper-trading research sandbox** — evolve algorithmic strategies
+against portfolio-level scores. Part of the [Waldo](https://github.com/mjwicker)
+local-first AI platform family.
 
-**Dual-book manual / conviction (paper only):** beside the algo executor you can run
-discretionary paper trades and `no_auto_exit` holds via `python manual_trade.py`
-(`buy|sell|hold|release|status`). Design: `docs/dual-book.md`. Never live money.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-0.5.0-purple)](#)
 
-**Location**: `WaldoTrader/`
-**Version**: v0.2.0
-**Test Suite**: 467 tests passing
-
-**Key files**:
-- `config/alpaca.json` — API credentials (paper key already saved)
-- `strategies/` — individual rule-based trading strategies
-- `agents/` — auto-research agents that propose, test, and rank strategy variants
-- `backtester/` — backtesting and A/B tournament engine
-- `experiments/` — logs of past runs and champion selection
-
-**Current Status**: Initial setup. Phase 0 in progress.
-
-**Security note**: This is a research sandbox separate from WaldoAI core (avoids polluting constrained-tier manifests and audit chain). Once proven, reusable patterns (agent harness, tournament logic, memory of experiments) will be ported back into Waldo.
-
-**To run**:
-```bash
-cd ~/Documents/Waldo/WaldoInc/Research/ai-trading-sandbox
-python3 -m venv venv
-source venv/bin/activate
-pip install alpaca-py pandas vectorbt pandas-ta rich
-```
-
-Next step: Build baseline backtester + first strategy (MA crossover) and connect to Alpaca paper account.
-
-**Do not commit real secrets to git.** Use .gitignore for config/.
+> **Research prototype · paper trading only.**  
+> This is not a live broker product, not financial advice, and not production
+> trading software. Never commit real API keys. Use Alpaca **paper** credentials
+> only (`config/alpaca.json` is gitignored).
 
 ---
 
-This project was started from the Crazy-Idea transcripts in the Waldo Wiki. It follows the recommendation to build outside Waldo first for speed and flexibility, then selectively port learnings back.
+## What it is
+
+A local Python stack that:
+
+1. Downloads historical market data  
+2. Runs strategy variants (momentum, mean-reversion, **meta-strategy**)  
+3. Scores runs with Sharpe / drawdown / profit factor → **composite score**  
+4. Keeps a **champion** config and mutates candidates (Karpathy-style autoresearch)  
+5. Optionally wires paper execution via Alpaca + optional broker MCP  
+
+**Meta-strategy overhaul (TR-1…TR-4, v0.5.0):** portfolio backtests,  
+`MetaStrategy` regime routing, confidence sizing, and evolvable **meta-config**
+(including C·σ deviation gates) via `python research_loop.py --meta`.
+
+---
+
+## Status
+
+| Item | State |
+|------|--------|
+| Version | **v0.5.0** |
+| Mode | Paper / research only |
+| License | MIT |
+| Secrets in git | No (`config/alpaca.json` ignored) |
+
+---
+
+## Quick start
+
+```bash
+git clone https://github.com/mjwicker/waldo-trader.git
+cd waldo-trader
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+# or: uv sync   # if using uv
+
+# Paper API keys (never commit the real file)
+cp config/alpaca.json.example config/alpaca.json
+# edit config/alpaca.json with Alpaca *paper* keys only
+
+# Leaf-strategy research loop
+python research_loop.py --strategy momentum --runs 5
+
+# TR-4 meta-config evolution (portfolio composite)
+python research_loop.py --meta --quick
+
+# Tests
+uv run pytest --tb=no -q
+# or: pytest --tb=no -q
+```
+
+---
+
+## Layout (high level)
+
+| Path | Role |
+|------|------|
+| `research_loop.py` | Evolutionary research loop (`run`, `run_per_candidate`, `run_meta`) |
+| `backtest.py` | Portfolio backtester |
+| `strategies/` | Momentum, mean-reversion, **meta** + variants |
+| `strategies/meta_config.py` | Meta genome (C·σ, floors, sizing) |
+| `regime_classifier.py` | Trending vs ranging + confidence |
+| `broker_mcp/` | Generic broker MCP socket (optional) |
+| `form4_consensus/` | Form-4 consensus filter (paper side lane) |
+| `trading/manual_book.py` | Dual-book manual / conviction paper trades |
+| `results/` | Champions + indexes (local runtime; not a secret store) |
+| `config/alpaca.json` | **Local only** — paper keys (gitignored) |
+
+---
+
+## Security
+
+- Do **not** commit `config/alpaca.json`, `.env`, or recovery codes.  
+- Example placeholder: `config/alpaca.json.example`.  
+- Live trading is out of scope for this public research tree.
+
+---
+
+## Relation to Waldo
+
+Built outside the WaldoAI hub so research can move fast without polluting
+constrained-tier manifests. Patterns that prove out (tournament scoring,
+manifest-style jobs, hybrid transport ideas) may port back into WaldoAI.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+Copyright (c) 2026 Michael Wicker / Waldo Systems LLC.
