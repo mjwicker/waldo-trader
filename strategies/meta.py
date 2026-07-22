@@ -22,12 +22,15 @@ Public API
 MetaStrategy(config)
     config keys (all optional, with defaults shown):
 
-    Common routing:
-      regime_window   int   Number of recent close bars used for rolling regime
-                            classification per symbol (default: 120).
-      index_data      dict  {symbol: DataFrame} for SPY/QQQ.  Passed directly
-                            to _index_regime_vote() each bar.  Omit to skip the
-                            macro vote.
+    Common routing (TR-4 meta_config knobs):
+      regime_window          int    Rolling bars for regime classify (default 120).
+      index_data             dict   {symbol: DataFrame} SPY/QQQ macro vote.
+      confidence_floor       float  Below this → equal-weight sizing (qty=0).
+      size_scale             float  Multiplier on confidence → quantity.
+      deviation_sigma_mult   float  C in |return| ≶ C·σ (default 2.0).
+      sigma_lookback_bars    int    Window for σ (default 20).
+      use_deviation_gate     bool   Prefer MR inside C·σ band (default True).
+      index_vote_weight      float  0 = skip macro vote; ≥0.5 = include.
 
     Passed through to leaf strategies:
       momentum        dict  Config forwarded to MomentumStrategy (default: {}).
@@ -44,8 +47,9 @@ MetaStrategy.current_regimes -> Dict[str, str]
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from regime_classifier import (
@@ -72,8 +76,16 @@ class MetaStrategy(BaseStrategy):
         self.regime_window: int = int(config.get("regime_window", DEFAULT_REGIME_WINDOW))
         self._index_data: Optional[Dict[str, pd.DataFrame]] = config.get("index_data")
 
-        momentum_cfg: Dict = config.get("momentum", {})
-        mean_rev_cfg: Dict = config.get("mean_reversion", {})
+        # TR-4 meta knobs (safe defaults match pre-TR-4 behaviour)
+        self.confidence_floor: float = float(config.get("confidence_floor", 0.5))
+        self.size_scale: float = float(config.get("size_scale", 1.0))
+        self.deviation_sigma_mult: float = float(config.get("deviation_sigma_mult", 2.0))
+        self.sigma_lookback_bars: int = int(config.get("sigma_lookback_bars", 20))
+        self.use_deviation_gate: bool = bool(config.get("use_deviation_gate", True))
+        self.index_vote_weight: float = float(config.get("index_vote_weight", 1.0))
+
+        momentum_cfg: Dict = config.get("momentum", {}) or {}
+        mean_rev_cfg: Dict = config.get("mean_reversion", {}) or {}
 
         self._momentum = MomentumStrategy(momentum_cfg)
         self._mean_rev = MeanReversionStrategy(mean_rev_cfg)
@@ -107,29 +119,69 @@ class MetaStrategy(BaseStrategy):
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _deviation_zscore(self, prices: List[float]) -> Optional[float]:
+        """
+        |last daily return| / σ(log returns over sigma_lookback_bars).
+
+        Returns None when the lookback is too short or σ is zero.
+        """
+        n = self.sigma_lookback_bars
+        if len(prices) < n + 2:
+            return None
+        # Exclude the triggering bar from the σ window (same idea as regime_classifier).
+        window = prices[-(n + 1) : -1]
+        log_returns = np.diff(np.log(np.array(window, dtype=float)))
+        if len(log_returns) < 2:
+            return None
+        sigma = float(np.std(log_returns, ddof=1))
+        if sigma <= 0:
+            return None
+        daily_return = (prices[-1] - prices[-2]) / prices[-2]
+        return abs(float(daily_return)) / sigma
+
     def _classify_symbol(
         self,
         symbol: str,
         prices: List[float],
         index_vote: Optional[str],
-    ) -> tuple[str, float]:
+    ) -> Tuple[str, float]:
         """
         Classify a single symbol using a rolling window of its close prices.
 
-        Parameters
-        ----------
-        symbol     : ticker string (unused for classification, kept for future
-                     per-symbol override hooks).
-        prices     : full close price list for the symbol, oldest first.
-        index_vote : pre-computed macro vote ("trending", "ranging", or None).
+        When use_deviation_gate is True (TR-4 default), the C·σ rule can
+        override the vote-board label:
 
-        Returns
-        -------
-        (label, confidence) where label is "trending" or "ranging" and
-        confidence is in [0.5, 1.0].
+          |recent return| < C · σ  → prefer mean-reversion ("ranging")
+          |recent return| ≥ C · σ  → prefer momentum ("trending")
+
+        C is ``deviation_sigma_mult`` (evolvable meta knob).
         """
-        window = prices[-self.regime_window:] if len(prices) > self.regime_window else prices
-        return classify_regime_with_confidence(window, index_vote=index_vote)
+        window = prices[-self.regime_window :] if len(prices) > self.regime_window else prices
+
+        # Soften macro vote when index_vote_weight is low (0 → skip).
+        effective_vote = index_vote
+        if effective_vote is not None and self.index_vote_weight < 0.5:
+            effective_vote = None
+
+        regime, confidence = classify_regime_with_confidence(
+            window, index_vote=effective_vote
+        )
+
+        if self.use_deviation_gate:
+            z = self._deviation_zscore(prices)
+            if z is not None:
+                c = self.deviation_sigma_mult
+                if z < c:
+                    # Inside the normal band → mean-reversion territory
+                    regime = "ranging"
+                    # Higher confidence when deeper inside the band
+                    confidence = max(confidence, min(1.0, 0.5 + 0.5 * (1.0 - z / c)))
+                else:
+                    # Breakout / shock → momentum territory
+                    regime = "trending"
+                    confidence = max(confidence, min(1.0, 0.5 + 0.5 * min(1.0, (z - c) / max(c, 1e-9))))
+
+        return regime, confidence
 
     def _macro_vote(self) -> Optional[str]:
         """
@@ -137,9 +189,9 @@ class MetaStrategy(BaseStrategy):
 
         Re-computes from self._index_data on every call so that callers who
         update index_data between bars get fresh macro signals automatically.
-        Returns None when no index data is configured.
+        Returns None when no index data is configured or weight is zero.
         """
-        if not self._index_data:
+        if not self._index_data or self.index_vote_weight <= 0:
             return None
         return _index_regime_vote(self._index_data)
 
@@ -227,7 +279,13 @@ class MetaStrategy(BaseStrategy):
         for sig in signals:
             if sig.action in ("buy", "sell") and sig.quantity <= 0:
                 confidence = self._current_confidences.get(sig.symbol, 0.5)
-                sig.quantity = confidence  # fractional weight, 0 < q ≤ 1
+                # TR-4: below confidence_floor → equal-weight fallback (qty=0).
+                if confidence < self.confidence_floor:
+                    sig.quantity = 0.0
+                else:
+                    # Proportional weight, scaled by size_scale, clamped to (0, 1].
+                    weight = confidence * self.size_scale
+                    sig.quantity = min(1.0, max(1e-6, weight))
 
         # Mirror position state so BaseStrategy.get_position() stays current.
         for sig in signals:

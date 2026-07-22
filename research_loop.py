@@ -176,6 +176,17 @@ def _build_strategy_instance(variant_config: Dict):
     """Build a strategy instance from variant config."""
     strategy_name = variant_config.get("strategy", "mean_reversion")
     changes = variant_config.get("changes", {})
+
+    # TR-4: meta-strategy genome → MetaStrategy (full portfolio router)
+    if strategy_name == "meta" or isinstance(variant_config.get("meta_config"), dict):
+        from strategies.meta import MetaStrategy
+        from strategies.meta_config import normalize_meta_config
+
+        raw_meta = variant_config.get("meta_config")
+        if not isinstance(raw_meta, dict):
+            # Allow flat meta knobs in changes for lightweight tests
+            raw_meta = changes if changes else {}
+        return MetaStrategy(normalize_meta_config(raw_meta))
     
     if strategy_name == "momentum" or "fast_ma" in changes or "slow_ma" in changes:
         from strategies.momentum import MomentumStrategy
@@ -265,10 +276,17 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
         equity_curve = result.get("equity_curve", [SIMULATED_CAPITAL])
         equity_timestamps = result.get("timestamps", [])
 
+        # Hash meta_config when present so TR-4 genomes are identifiable in indexes.
+        hash_payload = (
+            variant_config.get("meta_config")
+            if isinstance(variant_config.get("meta_config"), dict)
+            else variant_config.get("changes", {})
+        )
+
         return {
             "run_id": run_id,
             "strategy": variant_config.get("strategy", "unknown"),
-            "params_hash": _hash_params(variant_config.get("changes", {})),
+            "params_hash": _hash_params(hash_payload or {}),
             "timestamp": datetime.now().isoformat(),
             "capital": SIMULATED_CAPITAL,
             "final_value": equity_curve[-1] if equity_curve else SIMULATED_CAPITAL,
@@ -457,6 +475,162 @@ class ResearchLoop:
                     exc_info=True,
                 )
         return 1.0  # Default baseline
+
+    def _load_champion_meta_config(self) -> Optional[Dict]:
+        """Load TR-4 meta_config genome from current_champion.json (or legacy wrap)."""
+        from strategies.meta_config import meta_config_from_champion
+
+        champion_file = self.output_dir / "current_champion.json"
+        if not champion_file.exists():
+            return None
+        try:
+            with open(champion_file) as f:
+                data = json.load(f)
+            return meta_config_from_champion(data)
+        except Exception:
+            _logger.error(
+                "Failed to load champion meta_config from %s",
+                champion_file,
+                exc_info=True,
+            )
+            return None
+
+    def _mutate_meta_config_for_run(
+        self,
+        base_meta: Dict,
+        iteration: int,
+        mode: str,
+    ) -> Dict:
+        """Mutate a meta-config genome (TR-4) using exploit/explore/preserve scales."""
+        import random
+
+        from strategies.meta_config import mutate_meta_config, normalize_meta_config
+
+        if mode == "preserve":
+            return normalize_meta_config(base_meta)
+
+        scale = self.exploit_scale if mode == "exploit" else self.explore_scale
+        seed = (iteration * 2_654_435_761) ^ (hash("meta") & 0xFFFFFFFF)
+        rng = random.Random(seed & 0xFFFFFFFF)
+        return mutate_meta_config(base_meta, scale=scale, rng=rng, mode=mode)
+
+    def run_meta(self) -> Dict[str, Any]:
+        """
+        TR-4: Evolve meta-config against portfolio composite score.
+
+        Runs the full multi-symbol book through MetaStrategy for each mutated
+        meta-config. Keep/discard uses portfolio Sharpe → composite_score.
+        Champion file gains a ``meta_config`` field when a new best is found.
+
+        Does not modify scheduled_research.py or coding_agent.py.
+        """
+        from strategies.meta_config import (
+            default_meta_config,
+            normalize_meta_config,
+            variant_from_meta_config,
+        )
+
+        print(f"\n{'='*60}")
+        print("RESEARCH LOOP — TR-4 Meta-Config Evolution")
+        print(f"Champion Score: {self.champion_score:.3f}")
+        print(f"Iterations: {self.runs}")
+        print(f"{'='*60}\n")
+
+        self._load_market_data()
+        if not self.market_data:
+            return {
+                "strategy": "meta",
+                "total_runs": 0,
+                "keep_count": 0,
+                "discard_count": 0,
+                "crash_count": 0,
+                "all_results": [],
+                "error": "no market data",
+            }
+
+        print(f"Loaded {len(self.market_data)} symbols for meta portfolio backtest\n")
+
+        base_meta = self._load_champion_meta_config() or default_meta_config()
+        live_meta = normalize_meta_config(base_meta)
+        live_champion_score = self.champion_score
+
+        all_results: List[Dict] = []
+        keep_count = discard_count = crash_count = 0
+
+        for i in range(self.runs):
+            if i % 5 == 0:
+                mode = "preserve"
+            elif i % 5 == 1:
+                mode = "explore"
+            else:
+                mode = "exploit"
+
+            candidate_meta = self._mutate_meta_config_for_run(live_meta, i, mode)
+            variant = variant_from_meta_config(
+                candidate_meta, name=f"meta_genome_{i}_{mode}"
+            )
+            run_id = f"meta_{self.session_id}_{i}_{mode}"
+
+            try:
+                result = self._run_backtest_for_portfolio(
+                    self.market_data, variant, i + 1, "meta"
+                )
+                # Ensure run_id / strategy identity for champion write
+                result["run_id"] = result.get("run_id") or run_id
+                result["strategy"] = "meta"
+                result["variant_config"] = variant
+                result["meta_config"] = candidate_meta
+
+                score = result.get("composite_score") or 0.0
+                if result.get("status") in ("timeout", "crash", "error"):
+                    crash_count += 1
+                elif score > live_champion_score * (1 + self.champion_threshold) or (
+                    self.champion_threshold == 0.0 and score > live_champion_score
+                ):
+                    result["status"] = "keep"
+                    keep_count += 1
+                    live_champion_score = score
+                    live_meta = candidate_meta
+                    self._update_champion(result)
+                else:
+                    result["status"] = "discard"
+                    discard_count += 1
+
+                all_results.append(result)
+                self._save_json_result(result)
+            except Exception as exc:
+                _logger.error("TR-4 meta run %s failed: %s", i, exc, exc_info=True)
+                crash_count += 1
+                all_results.append(
+                    {
+                        "run_id": run_id,
+                        "strategy": "meta",
+                        "status": "crash",
+                        "error": str(exc),
+                        "composite_score": 0.0,
+                    }
+                )
+
+        # Adaptive bounds: any keep this sweep counts as champion progress
+        self._save_mutation_bounds(new_champion=bool(keep_count))
+
+        summary = {
+            "strategy": "meta",
+            "total_runs": len(all_results),
+            "keep_count": keep_count,
+            "discard_count": discard_count,
+            "crash_count": crash_count,
+            "all_results": all_results,
+            "champion_score": live_champion_score,
+            "final_meta_config": live_meta,
+        }
+        self._print_structured_summary(summary)
+        self._log_to_wiki(summary)
+        print(
+            f"\nTR-4 meta evolution done — keep={keep_count} discard={discard_count} "
+            f"crash={crash_count} champion={live_champion_score:.4f}"
+        )
+        return summary
 
     def _load_champion_params(self) -> Optional[Dict]:
         """Load the current champion's parameter dict for use as mutation base.
@@ -1995,10 +2169,22 @@ class ResearchLoop:
         """Update the champion file with new best result."""
         champion_file = self.output_dir / "current_champion.json"
 
+        variant_cfg = result.get("variant_config") or {}
+        # TR-4: prefer explicit meta_config on the result, else from variant.
+        meta_cfg = result.get("meta_config")
+        if meta_cfg is None and isinstance(variant_cfg.get("meta_config"), dict):
+            meta_cfg = variant_cfg.get("meta_config")
+
+        # Leaf params: for meta champions store empty changes; for leaf keep changes.
+        if result.get("strategy") == "meta" and meta_cfg is not None:
+            params_payload: Dict = {}
+        else:
+            params_payload = variant_cfg.get("changes", {}) or {}
+
         champion_data = {
             "version": f"v{self.session_id}-promoted",
             "strategy": result.get("strategy"),
-            "params": result.get("variant_config", {}).get("changes", {}),
+            "params": params_payload,
             # portfolio_sharpe is the primary sort/promote field (TR-1):
             # the Sharpe ratio computed from the combined portfolio equity curve.
             "portfolio_sharpe": result.get("sharpe"),
@@ -2019,6 +2205,11 @@ class ResearchLoop:
             "run_id": result.get("run_id"),
             "last_updated": datetime.now().isoformat()
         }
+        # TR-4: persist full meta genome when present
+        if meta_cfg is not None:
+            from strategies.meta_config import normalize_meta_config
+
+            champion_data["meta_config"] = normalize_meta_config(meta_cfg)
 
         with open(champion_file, 'w') as f:
             json.dump(champion_data, f, indent=2)
@@ -2374,6 +2565,16 @@ Examples:
     )
 
     parser.add_argument(
+        "--meta",
+        action="store_true",
+        dest="meta",
+        help=(
+            "TR-4 meta-config evolution: mutate MetaStrategy knobs (C·σ gate, "
+            "confidence floor, size scale, …) and score full-portfolio composite."
+        )
+    )
+
+    parser.add_argument(
         "--install-cron",
         action="store_true",
         dest="install_cron",
@@ -2402,7 +2603,9 @@ Examples:
     )
 
     try:
-        if args.per_candidate:
+        if args.meta:
+            summary = loop.run_meta()
+        elif args.per_candidate:
             summary = loop.run_per_candidate()
         else:
             summary = loop.run()
