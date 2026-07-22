@@ -2,6 +2,10 @@
 
 **Purpose**: Test the "crazy idea" of multi-agent auto-research (Karpathy-style) for algorithmic trading strategies. Pure paper-trading mode only for now.
 
+**Dual-book manual / conviction (paper only):** beside the algo executor you can run
+discretionary paper trades and `no_auto_exit` holds via `python manual_trade.py`
+(`buy|sell|hold|release|status`). Design: `docs/dual-book.md`. Never live money.
+
 **Location**: `WaldoTrader/`
 **Version**: v0.2.0
 **Test Suite**: 467 tests passing

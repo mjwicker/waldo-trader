@@ -24,6 +24,7 @@
   "risk_management": {
     "prune_on_negative_cash": true,
     "prune_oversized_pct": 50,
-    "prune_max_loss_pct": 8
+    "prune_max_loss_pct": 8,
+    "manual_book_max_pct": 25
   }
 }

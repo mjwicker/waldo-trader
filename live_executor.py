@@ -191,21 +191,31 @@ def last_close_from_market_data(market_data: dict, symbol: str) -> float | None:
 
 
 def load_position_state(path: Path = _POSITION_STATE_FILE) -> dict:
-    """Load peak/entry state persisted across executor runs."""
+    """Load peak/entry state (+ dual-book metadata) across executor runs.
+
+    ``books`` is the TR-MANUAL-1 dual-book map (manual / conviction holds).
+    Peaks remain algo trail-stop state; books must survive peak rewrites.
+    """
     if not path.exists():
-        return {"peaks": {}}
+        return {"peaks": {}, "books": {}}
     try:
         with path.open() as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
-            return {"peaks": {}}
+            return {"peaks": {}, "books": {}}
         peaks = data.get("peaks") or {}
         if not isinstance(peaks, dict):
             peaks = {}
-        return {"peaks": {str(k): float(v) for k, v in peaks.items() if float(v) > 0}}
+        books = data.get("books") or {}
+        if not isinstance(books, dict):
+            books = {}
+        return {
+            "peaks": {str(k): float(v) for k, v in peaks.items() if float(v) > 0},
+            "books": books,
+        }
     except Exception as exc:
         print(f"[WARN] could not read position_state.json: {exc}")
-        return {"peaks": {}}
+        return {"peaks": {}, "books": {}}
 
 
 def save_position_state(
@@ -213,7 +223,11 @@ def save_position_state(
     held_symbols: set[str] | list[str] | dict,
     path: Path = _POSITION_STATE_FILE,
 ) -> None:
-    """Persist peaks for still-held symbols; drop peaks for fully exited names."""
+    """Persist peaks for still-held symbols; drop peaks for fully exited names.
+
+    Preserves the dual-book ``books`` key (TR-MANUAL-1) so peak updates never
+    wipe manual/conviction hold flags.
+    """
     if isinstance(held_symbols, dict):
         held = set(held_symbols.keys())
     else:
@@ -223,10 +237,25 @@ def save_position_state(
         for sym, px in (peaks or {}).items()
         if sym in held and float(px) > 0
     }
+    # Preserve books from existing file (manual CLI owns that map).
+    books: dict = {}
+    try:
+        if path.exists():
+            with path.open() as fh:
+                prev = json.load(fh)
+            if isinstance(prev, dict) and isinstance(prev.get("books"), dict):
+                books = prev["books"]
+    except Exception:
+        books = {}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "peaks": cleaned,
+            "books": books,
+            "updated": datetime.now().isoformat(),
+        }
         with path.open("w") as fh:
-            json.dump({"peaks": cleaned, "updated": datetime.now().isoformat()}, fh, indent=2)
+            json.dump(payload, fh, indent=2)
     except Exception as exc:
         print(f"[WARN] could not write position_state.json: {exc}")
 
@@ -627,8 +656,40 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
             sell_signals.append(_s)
             _seen_sells.add(_s.symbol)
 
+    # TR-MANUAL-1: dual-book conviction holds block prune + strategy auto-exits.
+    # Explicit --liquidate below overrides holds (operator emergency exit).
+    if not args.liquidate and sell_signals:
+        try:
+            from trading.manual_book import (
+                filter_auto_exit_signals,
+                log_manual_hold_skips,
+                symbols_with_no_auto_exit,
+            )
+            _held_manual = symbols_with_no_auto_exit()
+            if _held_manual:
+                sell_signals, _skipped_holds = filter_auto_exit_signals(
+                    sell_signals, _held_manual
+                )
+                if _skipped_holds:
+                    _skipped_syms = log_manual_hold_skips(_skipped_holds)
+                    emit_event(
+                        "MANUAL_HOLD_SKIP",
+                        job="executor",
+                        severity="INFO",
+                        message=(
+                            f"skipped auto-exit for {len(_skipped_syms)} "
+                            f"no_auto_exit symbol(s)"
+                        ),
+                        phase=args.phase,
+                        corr_id=ctx.corr_id,
+                        metrics={"symbols": _skipped_syms},
+                    )
+        except Exception as _mb_exc:
+            print(f"[WARN] manual-book filter failed (non-fatal): {_mb_exc}")
+
     if args.liquidate:
         # Override all signals: force-sell every open position at current market price.
+        # Intentionally ignores no_auto_exit — operator emergency path.
         all_symbols = {**dataframe_to_strategy_format(raw_data)}
         liquidate_signals = []
         for sym, qty in current_positions.items():
