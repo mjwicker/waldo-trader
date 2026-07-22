@@ -1,0 +1,89 @@
+{
+  "description": "Synthetic Form-4 style filings for TR-FORM4-1 unit tests. Not real EDGAR data. Research sandbox only — not investment advice.",
+  "filings": [
+    {
+      "symbol": "AAPL",
+      "transaction_date": "2026-06-02",
+      "transaction_code": "P",
+      "shares": 5000,
+      "price_per_share": 190.0,
+      "owner_name": "Jane Officer",
+      "owner_relationship": "officer",
+      "is_10b5_1": false,
+      "accession": "FIX-AAPL-001",
+      "filing_date": "2026-06-03"
+    },
+    {
+      "symbol": "AAPL",
+      "transaction_date": "2026-06-05",
+      "transaction_code": "P",
+      "shares": 2000,
+      "price_per_share": 188.5,
+      "owner_name": "Bob TenPercent",
+      "owner_relationship": "ten_percent_owner",
+      "is_10b5_1": false,
+      "accession": "FIX-AAPL-002",
+      "filing_date": "2026-06-06"
+    },
+    {
+      "symbol": "MSFT",
+      "transaction_date": "2026-06-01",
+      "transaction_code": "S",
+      "shares": 10000,
+      "price_per_share": 420.0,
+      "owner_name": "Sell Director",
+      "owner_relationship": "director",
+      "is_10b5_1": true,
+      "accession": "FIX-MSFT-001",
+      "filing_date": "2026-06-02"
+    },
+    {
+      "symbol": "GOOG",
+      "transaction_date": "2026-06-04",
+      "transaction_code": "P",
+      "shares": 50,
+      "price_per_share": 175.0,
+      "owner_name": "Tiny Buyer",
+      "owner_relationship": "director",
+      "is_10b5_1": false,
+      "accession": "FIX-GOOG-001",
+      "filing_date": "2026-06-05"
+    },
+    {
+      "symbol": "NVDA",
+      "transaction_date": "2026-06-03",
+      "transaction_code": "P",
+      "shares": 1000,
+      "price_per_share": 900.0,
+      "owner_name": "Plan Officer",
+      "owner_relationship": "officer",
+      "is_10b5_1": true,
+      "accession": "FIX-NVDA-001",
+      "filing_date": "2026-06-04"
+    },
+    {
+      "symbol": "NVDA",
+      "transaction_date": "2026-06-08",
+      "transaction_code": "P",
+      "shares": 500,
+      "price_per_share": 910.0,
+      "owner_name": "Second Officer",
+      "owner_relationship": "officer",
+      "is_10b5_1": false,
+      "accession": "FIX-NVDA-002",
+      "filing_date": "2026-06-09"
+    },
+    {
+      "symbol": "AMZN",
+      "transaction_date": "2026-05-20",
+      "transaction_code": "P",
+      "shares": 3000,
+      "price_per_share": 180.0,
+      "owner_name": "Solo Officer",
+      "owner_relationship": "officer",
+      "is_10b5_1": false,
+      "accession": "FIX-AMZN-001",
+      "filing_date": "2026-05-21"
+    }
+  ]
+}
