@@ -46,7 +46,7 @@ _DATA_DIR.mkdir(exist_ok=True)
 # ---------------------------------------------------------------------------
 MEMBER_CACHE_MAX_AGE_SECONDS = 86_400  # 24h — refresh via screener if older
 PRICE_PERIOD = "60d"
-TOP_N = 3
+TOP_N = 15  # growth shortlist for open ranking + multi-buy (was 3)
 MIN_UPDAYS = 3   # price must close higher on at least this many of the last 5 days
 
 # Scoring weights

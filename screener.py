@@ -2,9 +2,14 @@
 """
 WaldoTrader screener — weekly stable candidate pool.
 
-Downloads S&P 500, Nasdaq 100, and Dow 30 member lists from Wikipedia (cached
-for 7 days), applies stability filters to 60 days of price history, and writes
-up to 20 stocks (max 4 per GICS sector) to waldotrader_data/stable_candidates.json.
+Downloads S&P 500, Nasdaq 100, Dow 30, and S&P 600 SmallCap member lists from
+Wikipedia (cached for 7 days), applies stability filters to 60 days of price
+history, and writes up to 20 stocks (max 4 per GICS sector) to
+waldotrader_data/stable_candidates.json.
+
+S&P 600 is the free small-cap expansion (Russell 2000-class exposure). A full
+official Russell 2000 membership file is not reliably available without
+vendor/API access; S&P 600 is the open substitute used here.
 
 Intended to be run weekly (Sunday before research run):
   30 17 * * 0  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && \\
@@ -16,11 +21,12 @@ import logging
 import sys
 import time
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
-
-import requests
-import pandas as pd
 from typing import Any
+
+import pandas as pd
+import requests
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -69,7 +75,7 @@ def _fetch_sp500() -> list[dict[str, str]]:
     """Fetch S&P 500 members from Wikipedia (Symbol + GICS Sector)."""
     url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
     html = requests.get(url, timeout=20, headers=_WIKI_HEADERS).text
-    tables = pd.read_html(html)
+    tables = pd.read_html(StringIO(html))
     df = tables[0]
     return [
         {"symbol": str(row["Symbol"]).replace(".", "-"), "sector": str(row["GICS Sector"])}
@@ -81,7 +87,7 @@ def _fetch_nasdaq100() -> list[dict[str, str]]:
     """Fetch Nasdaq 100 members from Wikipedia."""
     url = "https://en.wikipedia.org/wiki/Nasdaq-100"
     html = requests.get(url, timeout=20, headers=_WIKI_HEADERS).text
-    tables = pd.read_html(html)
+    tables = pd.read_html(StringIO(html))
     for tbl in tables:
         if "Ticker" in tbl.columns:
             cols: list[str] = [str(c) for c in tbl.columns]
@@ -100,7 +106,7 @@ def _fetch_dow30() -> list[dict[str, str]]:
     """Fetch Dow 30 members from Wikipedia."""
     url = "https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average"
     html = requests.get(url, timeout=20, headers=_WIKI_HEADERS).text
-    tables = pd.read_html(html)
+    tables = pd.read_html(StringIO(html))
     for tbl in tables:
         cols_lower = [str(c).lower() for c in tbl.columns]
         if "ticker" in cols_lower or "symbol" in cols_lower:
@@ -119,14 +125,44 @@ def _fetch_dow30() -> list[dict[str, str]]:
     return []
 
 
-def load_or_refresh_members() -> list[dict[str, str]]:
+def _fetch_sp600_smallcap() -> list[dict[str, str]]:
+    """Fetch S&P 600 SmallCap members from Wikipedia.
+
+    Free small-cap universe (~600 names) for size diversification outside the
+    S&P 500 / Nasdaq-100 large-cap bullseye. Used as the open-data stand-in for
+    Russell 2000-class exposure (full R2000 membership is not free/reliable).
     """
-    Return deduplicated member list (symbol + sector) for S&P 500, Nasdaq 100, Dow 30.
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_600_companies"
+    html = requests.get(url, timeout=30, headers=_WIKI_HEADERS).text
+    tables = pd.read_html(StringIO(html))
+    if not tables:
+        return []
+    df = tables[0]
+    # Expected columns: Symbol, Security, GICS Sector, ...
+    if "Symbol" not in df.columns:
+        return []
+    sector_col = "GICS Sector" if "GICS Sector" in df.columns else None
+    out: list[dict[str, str]] = []
+    for _, row in df.iterrows():
+        sym = str(row["Symbol"]).replace(".", "-").strip()
+        if not sym or sym.lower() == "nan":
+            continue
+        sector = str(row[sector_col]) if sector_col else "Unknown"
+        out.append({"symbol": sym, "sector": sector})
+    return out
+
+
+def load_or_refresh_members(*, force: bool = False) -> list[dict[str, str]]:
+    """
+    Return deduplicated member list (symbol + sector) for:
+      S&P 500, Nasdaq 100, Dow 30, S&P 600 SmallCap.
+
     Uses the file cache at waldotrader_data/index_members_cache.json if it is younger
     than MEMBER_CACHE_DAYS; otherwise re-fetches from Wikipedia and updates the cache.
+    Pass force=True to ignore cache age (e.g. after adding a new index).
     """
     cache_age_limit = MEMBER_CACHE_DAYS * 86400
-    if _MEMBER_CACHE.exists():
+    if not force and _MEMBER_CACHE.exists():
         age = time.time() - _MEMBER_CACHE.stat().st_mtime
         if age < cache_age_limit:
             log.info("Using cached index members (age %.1f days)", age / 86400)
@@ -140,6 +176,7 @@ def load_or_refresh_members() -> list[dict[str, str]]:
         (_fetch_sp500, "S&P 500"),
         (_fetch_nasdaq100, "Nasdaq 100"),
         (_fetch_dow30, "Dow 30"),
+        (_fetch_sp600_smallcap, "S&P 600 SmallCap"),
     ]
     for fetcher, name in fetchers:
         try:
@@ -235,9 +272,9 @@ def _flag_review_positions(scored_set: set[str]) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
-def run_screener() -> None:
+def run_screener(*, force_members: bool = False) -> None:
     """Run the full weekly screening pass and write stable_candidates.json."""
-    members = load_or_refresh_members()
+    members = load_or_refresh_members(force=force_members)
     log.info("Screening %d candidates for stability...", len(members))
 
     sys.path.insert(0, str(_REPO))
@@ -319,6 +356,16 @@ def run_screener() -> None:
 
 
 if __name__ == "__main__":
+    import argparse
+
     from logging_utils import job_context
+
+    parser = argparse.ArgumentParser(description="WaldoTrader weekly stability screener")
+    parser.add_argument(
+        "--force-members",
+        action="store_true",
+        help="Ignore index_members_cache age and re-fetch Wikipedia lists (e.g. after adding S&P 600)",
+    )
+    args = parser.parse_args()
     with job_context("screener"):
-        run_screener()
+        run_screener(force_members=args.force_members)

@@ -33,7 +33,11 @@ from logging_utils import WaldoTraderLogger, ACTIVITY_LOG_PATH, emit_event  # no
 # Defaults to logs/activity.md. Name kept as WIKI_LOG_PATH so existing tests can patch it.
 WIKI_LOG_PATH = ACTIVITY_LOG_PATH
 from prepare import (
-    SIMULATED_CAPITAL, download_data, GROWTH_TICKERS, STABLE_TICKERS
+    SIMULATED_CAPITAL,
+    download_data,
+    GROWTH_TICKERS,
+    STABLE_TICKERS,
+    load_screened_tickers,
 )
 from regime_classifier import classify_candidates, strategy_family_for_regime
 
@@ -1220,12 +1224,29 @@ class ResearchLoop:
         return variants
     
     def _load_market_data(self) -> Dict:
-        """Load market data for backtesting."""
+        """Load market data for backtesting.
+
+        Prefers screener + trend_finder JSON universe (``load_screened_tickers``).
+        Falls back to hardcoded GROWTH/STABLE constants when those files are
+        missing/stale (same policy as live_executor).
+        """
         if not self.market_data:
             print("Loading market data...")
             self.market_data = {}
-            self.market_data.update(download_data(GROWTH_TICKERS))
-            self.market_data.update(download_data(STABLE_TICKERS))
+            try:
+                growth, stable = load_screened_tickers()
+                print(
+                    f"  Universe from screener/trend: "
+                    f"{len(growth)} growth + {len(stable)} stable"
+                )
+            except Exception:
+                _logger.error(
+                    "load_screened_tickers failed — using GROWTH/STABLE constants",
+                    exc_info=True,
+                )
+                growth, stable = list(GROWTH_TICKERS), list(STABLE_TICKERS)
+            tickers = list(dict.fromkeys([*growth, *stable]))  # stable order, dedupe
+            self.market_data.update(download_data(tickers))
         return self.market_data
     
     def _compute_sweep_metrics(self, all_results: list, variants: list) -> dict:
