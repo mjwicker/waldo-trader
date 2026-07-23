@@ -19,9 +19,9 @@
     "min_trade_dollars": 25.0,
     "portfolio_rebalance_frequency_days": 7,
 
-    "min_cash_pct": 0.20,
+    "min_cash_pct": 0.10,
     "session_deploy_fraction": 1.0,
-    "max_buy_fraction_of_deployable": 1.0,
+    "max_buy_fraction_of_deployable": 0.1,
 
     "daily_deploy_rate": 0.30,
     "max_position_size_percent": 25
