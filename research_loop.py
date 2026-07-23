@@ -1386,11 +1386,15 @@ class ResearchLoop:
         else:
             return obj
     
-    # Hard sanity bound — trade counts above this are always a signal-generation
-    # bug, not normal strategy behaviour.  Checked BEFORE the dynamic threshold
-    # and never skipped (even on the first run) so parameter explosions like the
-    # 829-trade incident (2026-05-01) fail fast instead of silently producing
-    # -100% returns that are only found during post-analysis.
+    # Hard sanity bound — trade counts above this *were* treated as a
+    # signal-generation bug (2026-05-01: 829-trade capital wipe).  Different
+    # root causes (param explosion vs bounce/churn vs accounting bugs) need
+    # different fixes; a flat cutoff also false-positives multi-name meta books.
+    #
+    # 2026-07-22: ENFORCE_TRADE_COUNT_SANITY default False — observe whether
+    # high trade counts return; if they do, investigate cause (hypersensitivity /
+    # double-count / threshold bounce) rather than re-arming a blunt axe.
+    ENFORCE_TRADE_COUNT_SANITY = False
     _HARD_SANITY_TRADE_BOUND = 200
 
     # ── Structural mutation floors (TR-PARAM-BOUNDS-1, 2026-07-20) ──────────
@@ -1419,23 +1423,17 @@ class ResearchLoop:
         """
         Validate trade count is within acceptable bounds.
 
-        Checks if num_trades exceeds the hard sanity bound (always enforced)
-        or the dynamically computed threshold (skipped on the very first run
-        to allow natural discovery).
+        When ENFORCE_TRADE_COUNT_SANITY is False (default 2026-07-22), this is a
+        no-op so high multi-name trade counts are not hard-crashed. Re-enable
+        and investigate root cause if explosion-style runs reappear.
 
-        Args:
-            result: Backtest result dict with num_trades field.
-
-        Returns:
-            str: Either empty string (pass) or error message (fail).
-
-        Raises:
-            AssertionError: If trade count exceeds the hard sanity bound or
-                            the dynamically computed threshold.
+        When True: hard bound + dynamic threshold (see class attrs).
         """
+        if not self.ENFORCE_TRADE_COUNT_SANITY:
+            return ""
+
         num_trades = result.get("num_trades", 0)
 
-        # ── Hard sanity bound — always enforced ──────────────────────
         if num_trades > self._HARD_SANITY_TRADE_BOUND:
             error_msg = (
                 f"Trade count {num_trades} exceeds hard sanity bound "
@@ -1445,12 +1443,8 @@ class ResearchLoop:
             )
             raise AssertionError(error_msg)
 
-        # Check if we have ANY completed runs recorded yet
-        # (skip dynamic threshold only on very first run, before any history exists)
         trade_count_values = self._extract_trade_counts_from_json()
         if len(trade_count_values) == 0:
-            # First-ever run: skip dynamic validation to allow backtest to
-            # complete and establish a baseline for future runs
             return ""
 
         if num_trades > self.trade_count_threshold:
