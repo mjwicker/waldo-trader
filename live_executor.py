@@ -60,6 +60,11 @@ from prepare import download_data, load_screened_tickers  # noqa: E402
 from regime_classifier import classify_candidates, strategy_family_for_regime  # noqa: E402
 from strategies.momentum import MomentumStrategy  # noqa: E402
 from strategies.mean_reversion import MeanReversionStrategy  # noqa: E402
+from strategies.meta import MetaStrategy  # noqa: E402
+from strategies.meta_config import (  # noqa: E402
+    meta_config_from_champion,
+    normalize_meta_config,
+)
 from alpaca_client import AlpacaPaperClient  # noqa: E402
 from preflight import run_gates  # noqa: E402
 from trading_calendar import is_trading_day  # noqa: E402
@@ -101,6 +106,74 @@ def load_champion() -> dict | None:
             error_class=type(e).__name__,
         )
         return None
+
+
+def champion_uses_meta(champion: dict) -> bool:
+    """True when live path should run MetaStrategy.
+
+    Opt-in via ``strategy: \"meta\"`` only — presence of a nested meta_config
+    seed on a leaf champion does not flip the live path (avoids surprise).
+    """
+    if not isinstance(champion, dict):
+        return False
+    return str(champion.get("strategy") or "").lower() == "meta"
+
+
+def build_strategy_from_champion(champion: dict):
+    """Instantiate the live strategy for a champion dict.
+
+    - strategy == \"meta\" or meta_config present → MetaStrategy (regime + C·σ + both leaves)
+    - strategy == \"mean_reversion\" → MeanReversionStrategy(params)
+    - else → MomentumStrategy(params)
+    """
+    if champion_uses_meta(champion):
+        meta = meta_config_from_champion(champion)
+        # Prefer explicit meta_config; fall back to wrap of leaf params.
+        if isinstance(champion.get("meta_config"), dict):
+            meta = normalize_meta_config(champion["meta_config"])
+        # If leaf blocks empty, seed from champion.params for continuity.
+        params = champion.get("params") or {}
+        if params and not meta.get("momentum") and str(champion.get("strategy")) != "mean_reversion":
+            meta["momentum"] = dict(params)
+        if params and not meta.get("mean_reversion") and str(champion.get("strategy")) == "mean_reversion":
+            meta["mean_reversion"] = dict(params)
+        return MetaStrategy(normalize_meta_config(meta))
+
+    params = champion.get("params") or {}
+    if str(champion.get("strategy") or "") == "mean_reversion":
+        return MeanReversionStrategy(params)
+    return MomentumStrategy(params)
+
+
+def hydrate_meta_leaves(
+    meta_strategy: MetaStrategy,
+    *,
+    positions: dict[str, float],
+    avg_entry: dict[str, float],
+    peaks: dict[str, float],
+    market_data: dict,
+) -> dict[str, float]:
+    """Hydrate MetaStrategy hub + both leaf strategies for stops/exits."""
+    peaks = hydrate_strategy_exits(
+        meta_strategy,
+        positions=positions,
+        avg_entry=avg_entry,
+        peaks=peaks,
+        market_data=market_data,
+    )
+    # Leaves own trailing/entry state for exit signals
+    for leaf in (getattr(meta_strategy, "_momentum", None), getattr(meta_strategy, "_mean_rev", None)):
+        if leaf is None:
+            continue
+        leaf.current_positions = dict(positions)
+        peaks = hydrate_strategy_exits(
+            leaf,
+            positions=positions,
+            avg_entry=avg_entry,
+            peaks=peaks,
+            market_data=market_data,
+        )
+    return peaks
 
 
 # ---------------------------------------------------------------------------
@@ -405,8 +478,16 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
     params        = champion.get("params", {})
     champ_sharpe  = champion.get("sharpe", 0)
     champ_score   = champion.get("composite_score", 0)
+    use_meta      = champion_uses_meta(champion)
 
     print(f"Champion: {strategy_name}  score={champ_score:.4f}  sharpe={champ_sharpe:.3f}")
+    if use_meta:
+        _mc = champion.get("meta_config") or {}
+        print(
+            f"  Mode: META (C·σ={_mc.get('deviation_sigma_mult', 2.0)}, "
+            f"confidence_floor={_mc.get('confidence_floor', 0.5)}, "
+            f"size_scale={_mc.get('size_scale', 1.0)})"
+        )
     print(f"Params:   {params}\n")
 
     # ── 3. Connect to Alpaca first (live) so held symbols join the download ──
@@ -524,95 +605,144 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
     print(f"  Trending (momentum):      {sorted(momentum_data.keys())}")
     print(f"  Ranging  (mean-reversion): {sorted(mean_rev_data.keys())}\n")
 
-    # ── 6. Generate signals (champion family for entries; both for exits) ──────────
-    # Champion params drive the champion family (entries + intra-family exits).
-    # The off-family strategy runs with default params to evaluate any sell signals
-    # on positions stranded there by a regime or champion flip.
-    if strategy_name == "mean_reversion":
-        champ_strategy = MeanReversionStrategy(params)
-        champ_data     = mean_rev_data
-        off_data       = momentum_data
-        OffStrategy    = MomentumStrategy
-    else:
-        champ_strategy = MomentumStrategy(params)
-        champ_data     = momentum_data
-        off_data       = mean_rev_data
-        OffStrategy    = MeanReversionStrategy
-
-    if not champ_data:
-        print("[WARN] No symbols routed to champion family — checking off-family exits only.")
-
-    # Seed champion strategy with positions in its own family
-    champ_strategy.current_positions = {s: q for s, q in current_positions.items()
-                                         if s in champ_data}
-
-    # Broker cost basis + cross-run peaks so hard/trailing stops work on a fresh instance
+    # ── 6. Generate signals ───────────────────────────────────────────────────
+    # Leaf mode: champion family entries + off-family stranded exits.
+    # Meta mode (TR-4): MetaStrategy routes full book (momentum vs MR + C·σ).
     avg_entry = avg_entry_from_positions(raw_positions)
     position_state = load_position_state()
     peaks: dict[str, float] = dict(position_state.get("peaks") or {})
-    peaks = hydrate_strategy_exits(
-        champ_strategy,
-        positions=champ_strategy.current_positions,
-        avg_entry=avg_entry,
-        peaks=peaks,
-        market_data=champ_data,
-    )
-    if champ_strategy.current_positions and avg_entry:
-        for sym in sorted(champ_strategy.current_positions):
-            if sym in avg_entry:
-                last = last_close_from_market_data(champ_data, sym)
-                last_s = f"{last:.2f}" if last is not None else "?"
-                print(
-                    f"  [HYDRATE] {sym} entry={avg_entry[sym]:.2f} "
-                    f"peak={peaks.get(sym, avg_entry[sym]):.2f} last={last_s}"
-                )
-
-    # Remaining orphans = held but still no bars after re-registration attempt
-    orphans = [s for s in current_positions
-               if s not in champ_data and s not in off_data]
-    held_missing_bars = list(orphans)
-    for sym in orphans:
-        print(
-            f"[ERROR] Orphan position {sym}: not in any family dataset after "
-            f"re-registration, exit not evaluated."
-        )
-        emit_event(
-            "EXEC_ORPHAN",
-            job="executor",
-            severity="ERROR",
-            message=f"orphan {sym}: exit not evaluated (held missing bars)",
-            symbol=sym,
-            phase=args.phase,
-            corr_id=ctx.corr_id,
-        )
-
-    # Champion-family signals (entries + exits within that family)
-    champ_signals: list = (
-        champ_strategy.generate_signals(
-            dataframe_to_strategy_format(champ_data, entry_prices=avg_entry)
-        )
-        if champ_data else []
-    )
-
-    # Off-family exit signals — only instantiate if we actually hold positions there
-    off_positions = {s: q for s, q in current_positions.items() if s in off_data}
     off_sell_signals: list = []
-    if off_positions and off_data:
-        off_strategy = OffStrategy({})          # default params fine — exit evaluation only
-        off_strategy.current_positions = off_positions
-        peaks = hydrate_strategy_exits(
-            off_strategy,
-            positions=off_positions,
+
+    if use_meta:
+        champ_data = {**momentum_data, **mean_rev_data}
+        off_data: dict = {}
+        champ_strategy = build_strategy_from_champion(champion)
+        if not champ_data:
+            print("[WARN] No market data for MetaStrategy — no signals this session.")
+        champ_strategy.current_positions = dict(current_positions)
+        peaks = hydrate_meta_leaves(
+            champ_strategy,  # type: ignore[arg-type]
+            positions=champ_strategy.current_positions,
             avg_entry=avg_entry,
             peaks=peaks,
-            market_data=off_data,
+            market_data=champ_data,
         )
-        raw_off = off_strategy.generate_signals(
-            dataframe_to_strategy_format(off_data, entry_prices=avg_entry)
+        if champ_strategy.current_positions and avg_entry:
+            for sym in sorted(champ_strategy.current_positions):
+                if sym in avg_entry:
+                    last = last_close_from_market_data(champ_data, sym)
+                    last_s = f"{last:.2f}" if last is not None else "?"
+                    print(
+                        f"  [HYDRATE] {sym} entry={avg_entry[sym]:.2f} "
+                        f"peak={peaks.get(sym, avg_entry[sym]):.2f} last={last_s}"
+                    )
+        orphans = [s for s in current_positions if s not in champ_data]
+        held_missing_bars = list(orphans)
+        for sym in orphans:
+            print(
+                f"[ERROR] Orphan position {sym}: not in meta dataset after "
+                f"re-registration, exit not evaluated."
+            )
+            emit_event(
+                "EXEC_ORPHAN",
+                job="executor",
+                severity="ERROR",
+                message=f"orphan {sym}: exit not evaluated (held missing bars)",
+                symbol=sym,
+                phase=args.phase,
+                corr_id=ctx.corr_id,
+            )
+        champ_signals: list = (
+            champ_strategy.generate_signals(
+                dataframe_to_strategy_format(champ_data, entry_prices=avg_entry)
+            )
+            if champ_data
+            else []
         )
-        off_sell_signals = [s for s in raw_off if s.action == "sell"]
-        if off_sell_signals:
-            print(f"  Off-family exits: {[s.symbol for s in off_sell_signals]}")
+        if champ_signals:
+            n_buy = sum(1 for s in champ_signals if s.action == "buy")
+            n_sell = sum(1 for s in champ_signals if s.action == "sell")
+            print(f"  MetaStrategy signals: {n_buy} buy / {n_sell} sell")
+    else:
+        if strategy_name == "mean_reversion":
+            champ_strategy = MeanReversionStrategy(params)
+            champ_data     = mean_rev_data
+            off_data       = momentum_data
+            OffStrategy    = MomentumStrategy
+        else:
+            champ_strategy = MomentumStrategy(params)
+            champ_data     = momentum_data
+            off_data       = mean_rev_data
+            OffStrategy    = MeanReversionStrategy
+
+        if not champ_data:
+            print("[WARN] No symbols routed to champion family — checking off-family exits only.")
+
+        champ_strategy.current_positions = {
+            s: q for s, q in current_positions.items() if s in champ_data
+        }
+
+        peaks = hydrate_strategy_exits(
+            champ_strategy,
+            positions=champ_strategy.current_positions,
+            avg_entry=avg_entry,
+            peaks=peaks,
+            market_data=champ_data,
+        )
+        if champ_strategy.current_positions and avg_entry:
+            for sym in sorted(champ_strategy.current_positions):
+                if sym in avg_entry:
+                    last = last_close_from_market_data(champ_data, sym)
+                    last_s = f"{last:.2f}" if last is not None else "?"
+                    print(
+                        f"  [HYDRATE] {sym} entry={avg_entry[sym]:.2f} "
+                        f"peak={peaks.get(sym, avg_entry[sym]):.2f} last={last_s}"
+                    )
+
+        orphans = [
+            s for s in current_positions if s not in champ_data and s not in off_data
+        ]
+        held_missing_bars = list(orphans)
+        for sym in orphans:
+            print(
+                f"[ERROR] Orphan position {sym}: not in any family dataset after "
+                f"re-registration, exit not evaluated."
+            )
+            emit_event(
+                "EXEC_ORPHAN",
+                job="executor",
+                severity="ERROR",
+                message=f"orphan {sym}: exit not evaluated (held missing bars)",
+                symbol=sym,
+                phase=args.phase,
+                corr_id=ctx.corr_id,
+            )
+
+        champ_signals = (
+            champ_strategy.generate_signals(
+                dataframe_to_strategy_format(champ_data, entry_prices=avg_entry)
+            )
+            if champ_data
+            else []
+        )
+
+        off_positions = {s: q for s, q in current_positions.items() if s in off_data}
+        if off_positions and off_data:
+            off_strategy = OffStrategy({})
+            off_strategy.current_positions = off_positions
+            peaks = hydrate_strategy_exits(
+                off_strategy,
+                positions=off_positions,
+                avg_entry=avg_entry,
+                peaks=peaks,
+                market_data=off_data,
+            )
+            raw_off = off_strategy.generate_signals(
+                dataframe_to_strategy_format(off_data, entry_prices=avg_entry)
+            )
+            off_sell_signals = [s for s in raw_off if s.action == "sell"]
+            if off_sell_signals:
+                print(f"  Off-family exits: {[s.symbol for s in off_sell_signals]}")
 
     # Persist peaks for still-held symbols (drops fully exited names)
     save_position_state(peaks, current_positions)
