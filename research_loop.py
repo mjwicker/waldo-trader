@@ -40,6 +40,7 @@ from prepare import (
     load_screened_tickers,
 )
 from regime_classifier import classify_candidates, strategy_family_for_regime
+from research.trade_profile import compute_trade_profile
 
 _logger = WaldoTraderLogger("research_loop")
 
@@ -287,6 +288,13 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
             else variant_config.get("changes", {})
         )
 
+        # BacktestMetrics.to_dict uses avg_trade_duration_seconds (not avg_trade_duration).
+        avg_dur = metrics.get(
+            "avg_trade_duration_seconds",
+            metrics.get("avg_trade_duration", 0.0),
+        )
+        trade_profile = compute_trade_profile(trades)
+
         return {
             "run_id": run_id,
             "strategy": variant_config.get("strategy", "unknown"),
@@ -300,10 +308,11 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
             "profit_factor": profit_factor,
             "win_rate": win_rate,
             "num_trades": len(trades),
-            "avg_trade_duration": metrics.get("avg_trade_duration", 0.0),
+            "avg_trade_duration": avg_dur,
             "equity_curve": equity_curve,
             "equity_timestamps": equity_timestamps,
             "trades": trades,
+            "trade_profile": trade_profile,
             "variant_config": variant_config,
             "status": "completed"
         }
@@ -1281,6 +1290,11 @@ class ResearchLoop:
         Index file: results/index_YYYYMMDD.jsonl (one JSON object per line).
         """
         status = result.get("status", "unknown")
+        # Prefer precomputed trade_profile; rebuild from trades[] if missing (legacy paths).
+        tp = result.get("trade_profile")
+        if not isinstance(tp, dict):
+            tp = compute_trade_profile(result.get("trades") or [])
+            result["trade_profile"] = tp
         row = {
             "run_id": result.get("run_id", ""),
             "strategy": result.get("strategy", ""),
@@ -1295,6 +1309,14 @@ class ResearchLoop:
             "elapsed_seconds": result.get("elapsed_seconds", 0.0),
             "status": status,
             "error": result.get("error", "") if status in ("crash", "error", "timeout") else "",
+            # TR-PERF-LOG-1b: composite + trade_profile scalars (no full trades[])
+            "composite_score": result.get("composite_score", 0.0),
+            "n_buys": tp.get("n_buys", 0),
+            "n_sells": tp.get("n_sells", 0),
+            "n_partial_sells": tp.get("n_partial_sells", 0),
+            "median_hold_days": tp.get("median_hold_days"),
+            "pct_holds_lt_2d": tp.get("pct_holds_lt_2d"),
+            "trades_per_year": tp.get("trades_per_year"),
         }
         index_path = self.output_dir / f"index_{self.session_id}.jsonl"
         with open(index_path, "a") as f:
@@ -2333,10 +2355,20 @@ class ResearchLoop:
         # Anomaly flags
         anomalies = []
 
-        # Check for excessively high trade counts (>200)
+        # Check for excessively high trade counts (>200) — warn with profile, do not crash
         excessive_trades = [r for r in completed if r.get("num_trades", 0) > 200]
         if excessive_trades:
-            anomalies.append(f"HIGH_TRADE_COUNT: {len(excessive_trades)} strategies with >200 trades")
+            worst = max(excessive_trades, key=lambda r: r.get("num_trades", 0))
+            tp = worst.get("trade_profile") or {}
+            if not tp and worst.get("trades"):
+                tp = compute_trade_profile(worst.get("trades") or [])
+            anomalies.append(
+                f"HIGH_TRADE_COUNT: {len(excessive_trades)} strategies with >200 trades "
+                f"(worst n={worst.get('num_trades')}, "
+                f"median_hold_days={tp.get('median_hold_days')}, "
+                f"pct_holds_lt_2d={tp.get('pct_holds_lt_2d')}, "
+                f"n_partial_sells={tp.get('n_partial_sells')})"
+            )
 
         # Check for Sharpe cliffs (big gaps between runs)
         if len(sharpes) > 1:

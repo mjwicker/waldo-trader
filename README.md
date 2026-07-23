@@ -34,7 +34,7 @@ A local Python stack that:
 
 | Item | State |
 |------|--------|
-| Version | **v0.5.0** |
+| Version | **v0.5.1** |
 | Mode | Paper / research only |
 | License | MIT |
 | Secrets in git | No (`config/alpaca.json` ignored) |

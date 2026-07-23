@@ -23,6 +23,48 @@ from trading_calendar import is_trading_day
 logger = WaldoTraderLogger("backtest")
 
 
+def classify_exit_kind(reason: str, is_partial: bool) -> str:
+    """Map free-text sell reason + partial flag → shared exit_kind vocabulary.
+
+    Values: full | partial_trim | stop | take_profit | signal | eod | "" (buys).
+    """
+    r = (reason or "").lower()
+    if "end-of-series" in r or "liquidation" in r:
+        return "eod"
+    if "stop" in r:
+        return "stop"
+    if "take profit" in r or "take_profit" in r:
+        return "take_profit"
+    if is_partial:
+        return "partial_trim"
+    return "signal"
+
+
+def infer_strategy_family(strategy: Any, reason: str = "") -> str:
+    """Best-effort family tag for research forensics (momentum | mean_reversion | unknown)."""
+    name = ""
+    if strategy is not None:
+        name = (
+            getattr(strategy, "name", None)
+            or getattr(strategy, "__class__", type("x", (), {})).__name__
+            or ""
+        )
+    n = str(name).lower()
+    if "momentum" in n and "meta" not in n:
+        return "momentum"
+    if "mean" in n or "reversion" in n:
+        return "mean_reversion"
+    # Meta (or unknown leaf): reason heuristics
+    r = (reason or "").lower()
+    if "oversold" in r or "rsi" in r or "bb lower" in r or "take profit" in r or "stop loss" in r:
+        return "mean_reversion"
+    if "momentum" in r or "cross" in r or "ma " in r or "breakout" in r:
+        return "momentum"
+    if "meta" in n:
+        return "unknown"
+    return "unknown"
+
+
 @dataclass
 class Trade:
     """Record of a completed trade (entry or exit)."""
@@ -33,6 +75,11 @@ class Trade:
     timestamp: datetime
     pnl: float = 0.0  # Realized P&L for sells
     reason: str = ""
+    # Performance-logging fields (TR-PERF-LOG-1a) — additive / backward compatible
+    is_partial: bool = False
+    qty_remaining: float = 0.0  # position size after this fill (0 if flat)
+    exit_kind: str = ""  # sells only; see classify_exit_kind
+    strategy_family: str = "unknown"
 
 
 @dataclass
@@ -311,13 +358,21 @@ class Backtester:
 
                 self.current_capital -= cost
 
+                qty_after = (
+                    self.positions[symbol].quantity if symbol in self.positions else 0.0
+                )
+                family = infer_strategy_family(self.strategy, signal.reason)
                 self.trades.append(Trade(
                     symbol=symbol,
                     action="buy",
                     quantity=quantity,
                     price=price,
                     timestamp=current_time,
-                    reason=signal.reason
+                    reason=signal.reason,
+                    is_partial=False,
+                    qty_remaining=qty_after,
+                    exit_kind="",
+                    strategy_family=family,
                 ))
 
         elif signal.action == "sell":
@@ -333,6 +388,13 @@ class Backtester:
                     # Update capital
                     self.current_capital += proceeds
 
+                    # Update position first so qty_remaining is post-fill
+                    position.quantity -= sell_qty
+                    qty_remaining = position.quantity if position.quantity > 1e-12 else 0.0
+                    is_partial = qty_remaining > 1e-12
+                    exit_kind = classify_exit_kind(signal.reason, is_partial)
+                    family = infer_strategy_family(self.strategy, signal.reason)
+
                     # Record trade
                     self.trades.append(Trade(
                         symbol=symbol,
@@ -341,7 +403,11 @@ class Backtester:
                         price=price,
                         timestamp=current_time,
                         pnl=pnl,
-                        reason=signal.reason
+                        reason=signal.reason,
+                        is_partial=is_partial,
+                        qty_remaining=qty_remaining,
+                        exit_kind=exit_kind,
+                        strategy_family=family,
                     ))
 
                     # Track P&L and duration
@@ -350,9 +416,8 @@ class Backtester:
                         duration = (current_time - self.entry_times[symbol]).total_seconds()
                         self.trade_durations.append(duration)
 
-                    # Update or close position
-                    position.quantity -= sell_qty
-                    if position.quantity <= 0:
+                    # Close position book when flat
+                    if position.quantity <= 1e-12:
                         del self.positions[symbol]
                         del self.entry_times[symbol]
 
@@ -753,18 +818,24 @@ class Backtester:
         for symbol, position in list(self.positions.items()):
             sym_prices = historical_data.get(symbol, {}).get("prices", [])
             final_price = sym_prices[-1] if sym_prices else position.entry_price
-            proceeds = position.quantity * final_price
-            pnl = proceeds - (position.quantity * position.entry_price)
+            sell_qty = position.quantity
+            proceeds = sell_qty * final_price
+            pnl = proceeds - (sell_qty * position.entry_price)
             self.current_capital += proceeds
             self.trade_pnls.append(pnl)
+            reason = "end-of-series liquidation"
             self.trades.append(Trade(
                 symbol=symbol,
                 action="sell",
-                quantity=position.quantity,
+                quantity=sell_qty,
                 price=final_price,
                 timestamp=final_timestamp,
                 pnl=pnl,
-                reason="end-of-series liquidation",
+                reason=reason,
+                is_partial=False,
+                qty_remaining=0.0,
+                exit_kind=classify_exit_kind(reason, False),
+                strategy_family=infer_strategy_family(self.strategy, reason),
             ))
             del self.positions[symbol]
         # Rewrite the final equity point to match the now-realized cash balance
@@ -774,7 +845,7 @@ class Backtester:
         # Calculate final metrics
         metrics = self._calculate_metrics()
 
-        # Convert trades to dicts
+        # Convert trades to dicts (include TR-PERF-LOG enrichment fields)
         trades_dict = [
             {
                 "symbol": t.symbol,
@@ -783,7 +854,11 @@ class Backtester:
                 "price": t.price,
                 "timestamp": t.timestamp.isoformat(),
                 "pnl": t.pnl,
-                "reason": t.reason
+                "reason": t.reason,
+                "is_partial": t.is_partial,
+                "qty_remaining": t.qty_remaining,
+                "exit_kind": t.exit_kind,
+                "strategy_family": t.strategy_family,
             }
             for t in self.trades
         ]

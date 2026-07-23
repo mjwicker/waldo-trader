@@ -17,6 +17,7 @@ Ops traffic stays **inside this project**. `Wiki/log.md` is for agent/dev work o
 | **Lifecycle seal** | `waldotrader_data/audit/audit.jsonl` | HMAC-chained sparse events (promote / trade) — not the ops bus |
 | **Trade history** | trade log CSV via `trading/trade_log.py` | Position memory, not job health |
 | **Lab artifacts** | `results/*.json`, `logs/cycle_*.json` | Backtest and research cycle detail |
+| **Perf forensics** | `docs/performance-logging-baseline.md` · `trade_profile` · `scripts/audit_trade_profile.py` | High-trade / bounce / partial audits (TR-PERF-LOG) |
 
 All under `logs/` are **gitignored** (runtime). This file is tracked.
 
