@@ -92,6 +92,53 @@ def test_zero_signals_returns_zero(manager):
     assert manager.compute_position_size(1000.0, 0, 100.0, fractionable=True) == 0.0
 
 
+# ── cash-floor mode (min_cash_pct) ────────────────────────────────────────
+
+@pytest.fixture
+def cash_floor_manager(tmp_path):
+    cfg = {
+        "segments": [
+            {"name": "Growth", "allocation_percent": 60, "strategy": "momentum",
+             "description": "test"},
+            {"name": "Stable", "allocation_percent": 40, "strategy": "mean_reversion",
+             "description": "test"},
+        ],
+        "global_rules": {
+            "account_type": "cash",
+            "min_cash_pct": 0.20,
+            "session_deploy_fraction": 1.0,
+            "max_buy_fraction_of_deployable": 1.0,
+            "min_trade_dollars": 1.0,
+        },
+    }
+    import json
+    cfg_path = tmp_path / "strategies_floor.json"
+    cfg_path.write_text(json.dumps(cfg))
+    return PortfolioManager(
+        config_path=str(cfg_path), trade_log_path=str(tmp_path / "t.csv")
+    )
+
+
+def test_deployable_cash_respects_floor(cash_floor_manager):
+    # $100k equity all cash → reserve 20k → deployable 80k
+    assert abs(cash_floor_manager.deployable_cash(100_000, 100_000) - 80_000) < 1e-6
+    # Already at floor: cash 20k, equity 100k → deployable 0
+    assert cash_floor_manager.deployable_cash(20_000, 100_000) == 0.0
+
+
+def test_cash_floor_equal_split_four_signals(cash_floor_manager):
+    # deployable 80k / 4 = 20k each @ $100 → 200 shares
+    qty = cash_floor_manager.compute_position_size(
+        100_000, 4, 100.0, fractionable=True, portfolio_value=100_000
+    )
+    assert abs(qty - 200.0) < 1e-9
+
+
+def test_can_trade_false_at_cash_floor(cash_floor_manager):
+    assert cash_floor_manager.can_trade(20_000, 100_000) is False
+    assert cash_floor_manager.can_trade(100_000, 100_000) is True
+
+
 # ── process_signals ───────────────────────────────────────────────────────
 
 def test_process_skips_on_insufficient_cash(manager, capsys):

@@ -34,11 +34,40 @@ class PortfolioManager:
             else:
                 raise ValueError(f"Unknown strategy: {strategy_type}")
 
-    def can_trade(self, settled_cash: float) -> bool:
-        """Return True if there is enough settled cash to attempt any trade."""
-        deploy_rate = self.config["global_rules"].get("daily_deploy_rate", 0.30)
-        min_trade = self.config["global_rules"].get("min_trade_dollars", 1.0)
-        return (settled_cash * deploy_rate) >= min_trade
+    def deployable_cash(
+        self,
+        settled_cash: float,
+        portfolio_value: float | None = None,
+    ) -> float:
+        """Cash available for new buys while honoring min_cash_pct reserve.
+
+        When ``min_cash_pct`` is set (cash-floor book):
+            deployable = settled_cash - min_cash_pct * equity
+        Equity defaults to settled_cash when portfolio_value is unknown (flat book).
+
+        When ``min_cash_pct`` is absent: legacy deployable = daily_deploy_rate * cash.
+        """
+        rules = self.config["global_rules"]
+        settled = float(settled_cash or 0.0)
+        if settled <= 0:
+            return 0.0
+
+        if "min_cash_pct" in rules and rules["min_cash_pct"] is not None:
+            equity = float(portfolio_value) if portfolio_value and portfolio_value > 0 else settled
+            reserve = equity * float(rules["min_cash_pct"])
+            return max(0.0, settled - reserve)
+
+        deploy_rate = float(rules.get("daily_deploy_rate", 0.30))
+        return max(0.0, settled * deploy_rate)
+
+    def can_trade(
+        self,
+        settled_cash: float,
+        portfolio_value: float | None = None,
+    ) -> bool:
+        """Return True if deployable cash covers min_trade_dollars."""
+        min_trade = float(self.config["global_rules"].get("min_trade_dollars", 1.0))
+        return self.deployable_cash(settled_cash, portfolio_value) >= min_trade
 
     def compute_position_size(
         self,
@@ -46,32 +75,65 @@ class PortfolioManager:
         n_signals: int,
         price: float,
         fractionable: bool,
+        portfolio_value: float | None = None,
     ) -> float:
         """
-        Return share quantity for one signal using the x*y/z model.
+        Return share quantity for one buy signal.
 
-          x = daily_deploy_rate  (fraction of settled cash to spend today)
-          y = settled_cash       (non-marginable buying power from Alpaca)
-          z = n_signals          (number of valid buy signals this cycle)
+        Cash-floor mode (``min_cash_pct`` present):
+          pool = session_deploy_fraction * deployable_cash
+          per_trade = pool / n_signals
+          capped by max_buy_fraction_of_deployable * pool
 
-        Whole-share symbols: floors to integer shares; returns 0 if a full
-        share cannot be afforded, signalling the caller to skip the trade.
+        Legacy mode (no min_cash_pct):
+          x*y/z — daily_deploy_rate * cash / n_signals, cap max_position_size_percent.
+
+        Whole-share symbols: floor to integer; 0 means skip.
         """
         if n_signals <= 0 or settled_cash <= 0 or price <= 0:
             return 0.0
 
-        deploy_rate = self.config["global_rules"].get("daily_deploy_rate", 0.30)
-        max_pos_pct = self.config["global_rules"].get("max_position_size_percent", 25)
+        rules = self.config["global_rules"]
 
-        per_trade_dollars = (deploy_rate * settled_cash) / n_signals
-        # Hard cap: no single position exceeds max_position_size_percent of settled cash
-        per_trade_dollars = min(per_trade_dollars, settled_cash * (max_pos_pct / 100))
-
-        if fractionable:
-            return per_trade_dollars / price
+        if "min_cash_pct" in rules and rules["min_cash_pct"] is not None:
+            deployable = self.deployable_cash(settled_cash, portfolio_value)
+            session_frac = float(rules.get("session_deploy_fraction", 1.0))
+            pool = max(0.0, deployable * session_frac)
+            if pool <= 0:
+                return 0.0
+            max_frac = float(rules.get("max_buy_fraction_of_deployable", 1.0))
+            max_frac = min(max(max_frac, 0.0), 1.0)
+            per_trade_dollars = pool / n_signals
+            per_trade_dollars = min(per_trade_dollars, pool * max_frac if max_frac > 0 else per_trade_dollars)
         else:
-            whole_shares = math.floor(per_trade_dollars / price)
-            return float(whole_shares)
+            deploy_rate = float(rules.get("daily_deploy_rate", 0.30))
+            max_pos_pct = float(rules.get("max_position_size_percent", 25))
+            per_trade_dollars = (deploy_rate * settled_cash) / n_signals
+            per_trade_dollars = min(
+                per_trade_dollars, settled_cash * (max_pos_pct / 100.0)
+            )
+
+        min_trade = float(rules.get("min_trade_dollars", 1.0))
+        if per_trade_dollars < min_trade:
+            return 0.0
+
+        return self.shares_for_dollars(per_trade_dollars, price, fractionable)
+
+    def shares_for_dollars(
+        self,
+        dollars: float,
+        price: float,
+        fractionable: bool,
+    ) -> float:
+        """Convert a dollar budget into a share quantity (0 if below min trade)."""
+        if dollars <= 0 or price <= 0:
+            return 0.0
+        min_trade = float(self.config["global_rules"].get("min_trade_dollars", 1.0))
+        if dollars < min_trade:
+            return 0.0
+        if fractionable:
+            return dollars / price
+        return float(math.floor(dollars / price))
 
     def process_signals(
         self,

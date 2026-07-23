@@ -15,11 +15,16 @@
   ],
   "global_rules": {
     "account_type": "cash",
-    "daily_deploy_rate": 0.30,
     "min_holding_days": 2,
-    "max_position_size_percent": 25,
-    "min_trade_dollars": 1.0,
-    "portfolio_rebalance_frequency_days": 7
+    "min_trade_dollars": 25.0,
+    "portfolio_rebalance_frequency_days": 7,
+
+    "min_cash_pct": 0.20,
+    "session_deploy_fraction": 1.0,
+    "max_buy_fraction_of_deployable": 1.0,
+
+    "daily_deploy_rate": 0.30,
+    "max_position_size_percent": 25
   },
   "risk_management": {
     "prune_on_negative_cash": true,
@@ -28,3 +33,4 @@
     "manual_book_max_pct": 25
   }
 }
+

@@ -69,7 +69,7 @@ from alpaca_client import AlpacaPaperClient  # noqa: E402
 from preflight import run_gates  # noqa: E402
 from trading_calendar import is_trading_day  # noqa: E402
 from portfolio.manager import PortfolioManager  # noqa: E402
-from portfolio.lifecycle import resolve_sell_quantity  # noqa: E402
+from portfolio.lifecycle import rank_buy_signals, resolve_sell_quantity  # noqa: E402
 from strategies.base import TradeSignal  # noqa: E402
 from logging_utils import prepend_activity_log, emit_event, job_context  # noqa: E402
 
@@ -834,8 +834,9 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         print(f"[LIQUIDATE] Overriding signals — force-selling {len(liquidate_signals)} position(s): "
               f"{[s.symbol for s in liquidate_signals]}")
 
-    # ── 6b. Sort buy signals by trend score; enforce one-buy-per-session ────
-    # Load trend scores written by trend_finder.py (if available).
+    # ── 6b. Rank all buy signals (no one-buy-per-session cap) ──────────────
+    # Cash-floor sizing splits deployable cash across every buy this session.
+    # Mid/close re-run meta on the full universe + all live holdings for exits.
     _trend_scores: dict[str, float] = {}
     _trend_file = _REPO / "waldotrader_data" / "trend_candidates.json"
     if _trend_file.exists():
@@ -848,22 +849,15 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
             print(f"[WARN] Could not load trend scores for buy ranking: {_e}")
 
     if buy_signals:
-        buy_signals.sort(
-            key=lambda s: _trend_scores.get(s.symbol, float("-inf")),
-            reverse=True,
-        )
+        buy_signals = rank_buy_signals(buy_signals, _trend_scores)
         if len(buy_signals) > 1:
-            queued_buys = buy_signals[1:]
-            buy_signals = [buy_signals[0]]
-            for _q in queued_buys:
-                _qscore = _trend_scores.get(_q.symbol)
-                _score_str = f"{_qscore:.4f}" if _qscore is not None else "n/a"
-                print(
-                    f"  [QUEUED] {_q.symbol} (score={_score_str}) — "
-                    f"queued: insufficient cash for this session"
-                )
+            print(
+                f"  Multi-buy session: {len(buy_signals)} candidates "
+                f"(ranked by trend; sized from cash-floor deployable pool)"
+            )
 
-    signals      = buy_signals + sell_signals
+    # Sells first so same-session exits can free cash before buys are sized.
+    signals = sell_signals + buy_signals
 
     print(f"Signals generated: {len(buy_signals)} buy / {len(sell_signals)} sell")
     for sig in signals:
@@ -897,73 +891,120 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         _snapshot_equity(args.dry_run, client)
         return 0
 
-    # ── 7. Size and submit orders ────────────────────────────────────────
+    # ── 7. Size and submit orders (sells first; multi-buy cash-floor) ─────
     pm = PortfolioManager()
     orders_submitted = []
     orders_skipped   = []
 
-    if buy_signals and not pm.can_trade(settled_cash):
-        print(f"[SKIP] Insufficient settled cash (${settled_cash:,.2f}) to meet minimum trade size. No buys submitted.")
-        buy_signals = []
-        signals = sell_signals
+    portfolio_value = float(settled_cash)
+    if not args.dry_run and client is not None:
+        try:
+            _acct = client.get_account()
+            if "error" not in _acct:
+                portfolio_value = float(
+                    _acct.get("portfolio_value") or _acct.get("equity") or settled_cash
+                )
+        except Exception:
+            pass
 
-    for sig in signals:
-        if sig.action == "buy":
-            fractionable = client.is_fractionable(sig.symbol) if client else True
-            qty = pm.compute_position_size(settled_cash, len(buy_signals), sig.price, fractionable)
-            if qty < 0.001:
-                orders_skipped.append((sig.symbol, "qty too small"))
-                continue
-        else:
-            # Sell: resolve against actual held quantity from Alpaca. A signal
-            # quantity smaller than what's held (e.g. a trailing-stop partial
-            # trim) is honored as a partial sell; None/0/negative/>=held all
-            # resolve to a full close — see resolve_sell_quantity() docstring.
-            # Previously this always sold the full held quantity regardless of
-            # what the strategy signal requested (T-Trader-trail-stop-rework,
-            # 2026-07-17).
-            held = current_positions.get(sig.symbol, 0.0)
-            qty = resolve_sell_quantity(sig.quantity, held)
-            if qty <= 0:
-                orders_skipped.append((sig.symbol, "no position to sell"))
-                continue
+    working_cash = float(settled_cash)
+    should_submit = not args.dry_run and (market_open or args.force)
 
-        print(f"  {'[DRY RUN] ' if args.dry_run else ''}"
-              f"{'BUY' if sig.action == 'buy' else 'SELL'} "
-              f"{qty:.4f} {sig.symbol} @ ~{sig.price:.2f}")
-
-        should_submit = not args.dry_run and (market_open or args.force)
-
+    def _submit(sig, qty: float) -> bool:
+        """Submit or dry-run one order. Returns True if counted as filled/accepted."""
+        nonlocal working_cash
+        notional = float(qty) * float(sig.price or 0)
+        print(
+            f"  {'[DRY RUN] ' if args.dry_run else ''}"
+            f"{'BUY' if sig.action == 'buy' else 'SELL'} "
+            f"{qty:.4f} {sig.symbol} @ ~{sig.price:.2f}"
+        )
         if args.dry_run:
-            orders_submitted.append({"symbol": sig.symbol, "side": sig.action,
-                                     "qty": qty, "status": "dry_run"})
-        elif not should_submit:
+            orders_submitted.append(
+                {"symbol": sig.symbol, "side": sig.action, "qty": qty, "status": "dry_run"}
+            )
+            return True
+        if not should_submit:
             reason = "holiday" if not market_open else "after-hours"
             print(f"    [SKIP - {reason}] Market closed - monitoring only, no order submitted")
             orders_skipped.append((sig.symbol, f"market closed ({reason})"))
-        else:
-            result = client.submit_order(sig.symbol, qty, sig.action)
-            if "error" in result:
-                print(f"    [ERROR] {result['error']}")
-                orders_skipped.append((sig.symbol, result["error"]))
-            else:
-                print(f"    Order {result['order_id']} submitted — status={result['status']}")
-                orders_submitted.append(result)
-                try:
-                    from trading.live_record import record_live_order
-                    record_live_order(
-                        side=sig.action,
-                        symbol=sig.symbol,
-                        qty=qty,
-                        price=float(sig.price or 0),
-                        reason=getattr(sig, "reason", "") or "",
-                        strategy=strategy_name,
-                        order_id=str(result.get("order_id", "")),
-                        job="executor",
-                        dry_run=False,
-                    )
-                except Exception as rec_exc:
-                    print(f"    [WARN] live_record failed (non-fatal): {rec_exc}")
+            return False
+        assert client is not None
+        result = client.submit_order(sig.symbol, qty, sig.action)
+        if "error" in result:
+            print(f"    [ERROR] {result['error']}")
+            orders_skipped.append((sig.symbol, result["error"]))
+            return False
+        print(f"    Order {result['order_id']} submitted — status={result['status']}")
+        orders_submitted.append(result)
+        try:
+            from trading.live_record import record_live_order
+            record_live_order(
+                side=sig.action,
+                symbol=sig.symbol,
+                qty=qty,
+                price=float(sig.price or 0),
+                reason=getattr(sig, "reason", "") or "",
+                strategy=strategy_name,
+                order_id=str(result.get("order_id", "")),
+                job="executor",
+                dry_run=False,
+            )
+        except Exception as rec_exc:
+            print(f"    [WARN] live_record failed (non-fatal): {rec_exc}")
+        return True
+
+    # Pass 1 — sells (free cash / reduce risk before buys)
+    for sig in sell_signals:
+        held = current_positions.get(sig.symbol, 0.0)
+        qty = resolve_sell_quantity(sig.quantity, held)
+        if qty <= 0:
+            orders_skipped.append((sig.symbol, "no position to sell"))
+            continue
+        notional = float(qty) * float(sig.price or 0)
+        if _submit(sig, qty):
+            working_cash += notional
+            current_positions[sig.symbol] = max(
+                0.0, float(held) - float(qty)
+            )
+
+    # Pass 2 — multi-buy: equal split of post-sell deployable (cash floor)
+    n_buy = len(buy_signals)
+    deployable = pm.deployable_cash(working_cash, portfolio_value)
+    print(
+        f"Cash-floor sizing: settled/working=${working_cash:,.2f} equity≈${portfolio_value:,.2f} "
+        f"deployable=${deployable:,.2f} across {n_buy} buy signal(s)"
+    )
+
+    if n_buy == 0:
+        pass
+    elif not pm.can_trade(working_cash, portfolio_value):
+        print(
+            f"[SKIP] Deployable ${deployable:,.2f} below min trade — no new buys."
+        )
+        for sig in buy_signals:
+            orders_skipped.append((sig.symbol, "cash floor / min trade"))
+    else:
+        dollars_each = deployable / n_buy
+        max_frac = float(
+            pm.config["global_rules"].get("max_buy_fraction_of_deployable", 1.0)
+        )
+        max_frac = min(max(max_frac, 0.0), 1.0)
+        if max_frac > 0:
+            dollars_each = min(dollars_each, deployable * max_frac)
+        print(f"  Equal-split budget: ${dollars_each:,.2f} per buy signal")
+        for sig in buy_signals:
+            fractionable = client.is_fractionable(sig.symbol) if client else True
+            # Still respect live cash floor on remaining working_cash
+            room = pm.deployable_cash(working_cash, portfolio_value)
+            spend = min(dollars_each, room)
+            qty = pm.shares_for_dollars(spend, float(sig.price or 0), fractionable)
+            if qty < 0.001:
+                orders_skipped.append((sig.symbol, "qty too small / cash floor"))
+                continue
+            notional = float(qty) * float(sig.price or 0)
+            if _submit(sig, qty):
+                working_cash = max(0.0, working_cash - notional)
 
     if orders_skipped:
         print(f"\nSkipped: {orders_skipped}")
