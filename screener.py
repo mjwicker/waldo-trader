@@ -59,6 +59,22 @@ _WIKI_HEADERS = {"User-Agent": "WaldoTraderScreener/1.0 (personal research tool;
 # Configuration
 # ---------------------------------------------------------------------------
 MEMBER_CACHE_DAYS = 7
+
+# Symbols to exclude even when Wikipedia's constituent tables still list them.
+# Wikipedia's index-membership pages lag real corporate actions — this is the
+# defensive filter for when the source data itself is stale, not just our cache.
+# Each entry must record the real-world reason and when it was confirmed dead,
+# so a future cleanup pass isn't just recreating the same evidence from scratch.
+_EXCLUDED_SYMBOLS: dict[str, str] = {
+    # Class A common stock converted 1:1 into Class C (plain "CWEN") at
+    # 12:01am ET May 1 2026 per Clearway Energy's charter amendment; "CWEN.A"
+    # was delisted from the NYSE the same day. Confirmed live 2026-07-23: this
+    # exact symbol returns a hard 404 "Quote not found" from Yahoo Finance /
+    # yfinance, not a transient outage — Wikipedia's S&P 600 table just hasn't
+    # caught up yet. Plain "CWEN" (Class C, the surviving symbol) is unaffected
+    # and stays in the universe normally.
+    "CWEN-A": "delisted 2026-05-01 (Clearway Energy Class A->C conversion; use CWEN)",
+}
 PRICE_PERIOD = "60d"
 RETURN_STD_THRESHOLD = 0.015   # 1.5% daily return std dev
 MAX_SINGLE_DAY_DROP = -0.05    # -5%
@@ -167,7 +183,8 @@ def load_or_refresh_members(*, force: bool = False) -> list[dict[str, str]]:
         if age < cache_age_limit:
             log.info("Using cached index members (age %.1f days)", age / 86400)
             with _MEMBER_CACHE.open() as fh:
-                return json.load(fh)
+                cached = json.load(fh)
+            return [m for m in cached if m["symbol"] not in _EXCLUDED_SYMBOLS]
 
     log.info("Fetching index member lists from Wikipedia...")
     members: dict[str, str] = {}  # symbol → sector (dedup by symbol)
@@ -184,6 +201,8 @@ def load_or_refresh_members(*, force: bool = False) -> list[dict[str, str]]:
             log.info("  %s: %d symbols", name, len(items))
             for item in items:
                 sym = item["symbol"]
+                if sym in _EXCLUDED_SYMBOLS:
+                    continue
                 if sym not in members:
                     members[sym] = item["sector"]
         except Exception:
