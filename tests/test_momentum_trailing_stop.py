@@ -732,3 +732,83 @@ def test_hard_stop_always_full_close_even_with_small_trim_fraction():
     assert len(sell_signals) == 1
     assert "Stop-loss" in sell_signals[0].reason
     assert sell_signals[0].quantity == 100.0  # full close, not 100*0.1
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Dust floor (T-TRIM-FLOOR-1, 2026-07-24): a trim that would leave a
+# negligible remainder converts to a full close instead of decaying the
+# position toward (but never reaching) zero.
+# ════════════════════════════════════════════════════════════════════════════
+
+
+def test_trim_converts_to_full_close_below_min_position_value():
+    """When position * (1 - trim_fraction) * price < min_position_value, the
+    trailing stop should fully close instead of partially trimming."""
+    config = {
+        "fast_ma": 5, "slow_ma": 10, "momentum_period": 3, "min_momentum": 1.0,
+        "volume_sma_period": 3, "atr_period": 3,
+        "trailing_stop_pct": 5.0, "stop_loss_percent": 8.0, "exit_cooldown_days": 5,
+        "trim_fraction": 0.4, "min_position_value": 5.0,
+    }
+    strategy = MomentumStrategy(config)
+
+    # Tiny remaining position: 1 share at ~$10 -> post-trim remainder = 1 * 0.6 * 10 = $6... too
+    # high; use 0.5 share so post-trim remainder = 0.5 * 0.6 * 10 = $3.00 < $5 floor.
+    strategy.current_positions["DUST"] = 0.5
+    strategy.entry_prices["DUST"] = 8.0
+    strategy.peak_prices["DUST"] = 12.0
+
+    # Pullback below the gain-retracement trigger (12 - 5%*(12-8) = 11.8), well
+    # above the hard stop (8 * 0.92 = 7.36), so this is unambiguously a trailing-stop path.
+    prices = [7, 7.5, 8, 8.5, 9, 9.5, 10, 11, 12, 10.0]
+    market_data = create_market_data("DUST", prices)
+    signals = strategy.generate_signals(market_data)
+
+    sell_signals = [sig for sig in signals if sig.action == "sell"]
+    assert len(sell_signals) == 1
+    assert "dust floor" in sell_signals[0].reason
+    assert sell_signals[0].quantity == 0.5  # full close, not 0.5 * trim_fraction
+
+    # Full close semantics: cooldown starts, tracking dicts cleared, matching
+    # every other full-close path (hard stop, MA crossover).
+    assert "DUST" in strategy.last_exit_time
+    assert "DUST" not in strategy.entry_prices
+    assert "DUST" not in strategy.peak_prices
+
+
+def test_trim_stays_partial_when_remainder_above_min_position_value():
+    """A trim on a normally-sized position, well above the dust floor, is
+    unaffected by the new floor check — still a partial trim."""
+    config = {
+        "fast_ma": 5, "slow_ma": 10, "momentum_period": 3, "min_momentum": 1.0,
+        "volume_sma_period": 3, "atr_period": 3,
+        "trailing_stop_pct": 5.0, "stop_loss_percent": 8.0, "exit_cooldown_days": 5,
+        "trim_fraction": 0.4, "min_position_value": 5.0,
+    }
+    strategy = MomentumStrategy(config)
+
+    strategy.current_positions["NORMAL"] = 100.0
+    strategy.entry_prices["NORMAL"] = 100.0
+    strategy.peak_prices["NORMAL"] = 120.0
+
+    prices = [95, 97, 99, 100, 102, 105, 110, 115, 120, 113.9]
+    market_data = create_market_data("NORMAL", prices)
+    signals = strategy.generate_signals(market_data)
+
+    sell_signals = [sig for sig in signals if sig.action == "sell"]
+    assert len(sell_signals) == 1
+    assert "dust floor" not in sell_signals[0].reason
+    assert sell_signals[0].quantity == pytest.approx(100.0 * 0.4)
+    # Partial trim semantics preserved: no cooldown, position stays open.
+    assert "NORMAL" not in strategy.last_exit_time
+    assert strategy.entry_prices["NORMAL"] == 100.0
+
+
+def test_min_position_value_defaults_to_five_dollars():
+    config = {
+        "fast_ma": 5, "slow_ma": 10, "momentum_period": 3, "min_momentum": 1.0,
+        "volume_sma_period": 3, "atr_period": 3,
+        "trailing_stop_pct": 5.0, "stop_loss_percent": 8.0, "exit_cooldown_days": 5,
+    }
+    strategy = MomentumStrategy(config)
+    assert strategy.min_position_value == 5.0

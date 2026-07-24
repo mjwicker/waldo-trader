@@ -13,7 +13,10 @@ Phases:
 
 Env:
   WALDO_TRADER_RESEARCH_RUNS        default 12
-  WALDO_TRADER_RESEARCH_STRATEGIES  comma list, default "momentum"
+  WALDO_TRADER_RESEARCH_STRATEGIES  comma list, default "momentum,mean_reversion,meta".
+                                     "meta" is a special token: routed to
+                                     ResearchLoop.run_meta() instead of run() (TR-4
+                                     meta-config evolution has no leaf strategy_name).
 
 Usage:
   python scheduled_research.py
@@ -46,7 +49,7 @@ _REPO = Path(__file__).resolve().parent
 import os
 _DEFAULT_RESEARCH_RUNS = int(os.environ.get("WALDO_TRADER_RESEARCH_RUNS", "12"))
 _DEFAULT_RESEARCH_STRATEGIES = os.environ.get(
-    "WALDO_TRADER_RESEARCH_STRATEGIES", "momentum"
+    "WALDO_TRADER_RESEARCH_STRATEGIES", "momentum,mean_reversion,meta"
 ).strip()
 
 
@@ -218,12 +221,16 @@ def _run_scheduled_cycle(ctx) -> int:
                 f"(env WALDO_TRADER_RESEARCH_RUNS / WALDO_TRADER_RESEARCH_STRATEGIES)"
             )
             try:
+                is_meta = strategy_name == "meta"
                 loop = ResearchLoop(
-                    strategy_name=strategy_name,
+                    # run_meta() doesn't use strategy_name for leaf variant
+                    # selection (it mutates meta_config instead) — "momentum"
+                    # here is inert, matching the CLI's own --meta behavior.
+                    strategy_name="momentum" if is_meta else strategy_name,
                     runs=research_runs,
                     output_dir=RESULTS_DIR,
                 )
-                summary = loop.run()
+                summary = loop.run_meta() if is_meta else loop.run()
                 detail = {
                     "strategy": strategy_name,
                     "status": "completed",

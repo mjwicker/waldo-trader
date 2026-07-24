@@ -1,6 +1,6 @@
 from .base import BaseStrategy, TradeSignal
 from datetime import datetime
-from typing import List, Dict, Optional
+from typing import List, Dict
 import logging
 import pandas as pd
 
@@ -45,7 +45,7 @@ class MeanReversionStrategy(BaseStrategy):
     # Resampling helpers
     # ------------------------------------------------------------------
 
-    def _resample_to_4h(self, prices: List[float]) -> Optional[List[float]]:
+    def _resample_to_4h(self, prices: List[float]) -> List[float]:
         """Approximate 4h bars from a daily close series.
 
         Each "4h bar" is the close of every 4th daily bar (i.e. bars 3, 7, 11…
@@ -53,19 +53,19 @@ class MeanReversionStrategy(BaseStrategy):
         bars would use intraday data, but for backtesting on daily CSVs this
         provides a coarser signal that still filters out daily noise.
 
-        Returns None when there are fewer than bb_length resampled bars (the
-        minimum needed to compute Bollinger Bands), so the caller can degrade
-        gracefully.
+        Always returns the resampled list, even if shorter than bb_length —
+        the caller (_multi_timeframe_buy_condition) does the sufficiency check
+        itself and needs the real count for its diagnostic log message. Do not
+        collapse a short result to None here: that would throw away the actual
+        bar count and force the caller to log a hardcoded 0 instead of the
+        true (if insufficient) length.
         """
         if not prices:
-            return None
+            return []
         # Take every 4th close starting from index 3 (first full 4h candle)
-        resampled = prices[3::4]
-        if len(resampled) < self.bb_length:
-            return None
-        return resampled
+        return prices[3::4]
 
-    def _resample(self, prices: List[float], timeframe: str) -> Optional[List[float]]:
+    def _resample(self, prices: List[float], timeframe: str) -> List[float]:
         """Return resampled price series for the requested timeframe.
 
         Supported:
@@ -73,7 +73,9 @@ class MeanReversionStrategy(BaseStrategy):
             "4h"    — delegate to _resample_to_4h().
 
         Unknown timeframes fall back to daily and log a warning (graceful
-        degradation — we never raise from signal generation).
+        degradation — we never raise from signal generation). Always returns
+        a list (possibly shorter than bb_length, possibly empty) — never
+        None; the caller checks sufficiency itself.
         """
         if timeframe == "daily":
             return list(prices)
@@ -158,12 +160,12 @@ class MeanReversionStrategy(BaseStrategy):
 
         for tf in active_timeframes:
             tf_prices = self._resample(prices, tf)
-            if tf_prices is None or len(tf_prices) < self.bb_length:
+            if len(tf_prices) < self.bb_length:
                 logger.warning(
                     "MeanReversionStrategy: insufficient data for timeframe '%s' "
                     "(have %d bars, need %d) — skipping this timeframe",
                     tf,
-                    len(tf_prices) if tf_prices is not None else 0,
+                    len(tf_prices),
                     self.bb_length,
                 )
                 continue

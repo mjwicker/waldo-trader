@@ -49,6 +49,15 @@ class MomentumStrategy(BaseStrategy):
         # (RFC resolved 2026-07-17 — partial trim, not full close). Remaining
         # shares stay open and re-arm with a fresh peak.
         self.trim_fraction = config.get("trim_fraction", 0.4)
+        # Dollar floor on the remainder AFTER a trim. Below this, a partial
+        # trim is converted to a full close instead. Without this, repeated
+        # trims of trim_fraction geometrically decay a position toward zero
+        # without ever reaching it — get_position() stays > 0 for the life of
+        # the backtest, permanently blocking re-entry (the `elif` entry branch
+        # below only fires when position == 0) and generating trades on
+        # economically meaningless dust (observed: down to 1e-9-share fills
+        # in production backtests — found 2026-07-24, T-TRIM-FLOOR-1).
+        self.min_position_value = config.get("min_position_value", 5.0)
         self.last_exit_time: Dict[str, datetime] = {}
         self.peak_prices: Dict[str, float] = {}
         self.entry_prices: Dict[str, float] = {}
@@ -196,11 +205,24 @@ class MomentumStrategy(BaseStrategy):
                     trailing_trigger = peak - (self.trailing_stop_pct / 100) * (peak - entry_price)
                     if current_price < trailing_trigger:
                         drop_pct = (peak - current_price) / peak * 100
-                        signals.append(self._emit_trailing_stop_trim(
-                            symbol, position, current_price, bar_time,
-                            f"Trailing stop hit (peak={peak:.2f}, drop={drop_pct:.1f}%, "
-                            f"trim={self.trim_fraction:.0%})",
-                        ))
+                        remaining_value = position * (1 - self.trim_fraction) * current_price
+                        if remaining_value < self.min_position_value:
+                            # Dust floor: the post-trim remainder would be
+                            # economically meaningless. Full-close instead of
+                            # leaving a residue that can never reach exactly
+                            # zero and permanently blocks re-entry.
+                            signals.append(self._emit_full_close(
+                                symbol, position, current_price, bar_time,
+                                f"Trailing stop hit (peak={peak:.2f}, drop={drop_pct:.1f}%) "
+                                f"— dust floor: remainder ${remaining_value:.2f} < "
+                                f"${self.min_position_value:.2f}, full close",
+                            ))
+                        else:
+                            signals.append(self._emit_trailing_stop_trim(
+                                symbol, position, current_price, bar_time,
+                                f"Trailing stop hit (peak={peak:.2f}, drop={drop_pct:.1f}%, "
+                                f"trim={self.trim_fraction:.0%})",
+                            ))
                         continue
 
                     # ── Exit 3: MA crossover bearish ─────────────────────────

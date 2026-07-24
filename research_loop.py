@@ -81,6 +81,9 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         # Trail-stop rework (RFC resolved 2026-07-17): expose the gain-retracement
         # trail % and the partial-trim fraction to the research mutation space.
         "trailing_stop_pct", "trim_fraction",
+        # Dust floor (T-TRIM-FLOOR-1, 2026-07-24): forces a full close instead
+        # of an endless partial trim once the remainder is economically dead.
+        "min_position_value",
     },
 }
 
@@ -211,6 +214,10 @@ def _build_strategy_instance(variant_config: Dict):
             "stop_loss_percent": changes.get("stop_loss_percent", 8.0),
             "trailing_stop_pct": changes.get("trailing_stop_pct", 5.0),
             "trim_fraction": changes.get("trim_fraction", 0.4),
+            # Dust floor (T-TRIM-FLOOR-1, 2026-07-24): below this remaining
+            # $ value, a trim converts to a full close instead of decaying
+            # the position toward zero forever.
+            "min_position_value": changes.get("min_position_value", 5.0),
         }
         return MomentumStrategy(config)
     else:
