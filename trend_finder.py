@@ -39,6 +39,8 @@ _REPO = Path(__file__).resolve().parent
 _DATA_DIR = _REPO / "waldotrader_data"
 _MEMBER_CACHE = _DATA_DIR / "index_members_cache.json"
 _TREND_OUT = _DATA_DIR / "trend_candidates.json"
+_TREND_FULL_OUT = _DATA_DIR / "trend_candidates_full.json"
+_TREND_CAPPED_OUT = _DATA_DIR / "trend_candidates_capped.json"
 _DATA_DIR.mkdir(exist_ok=True)
 
 # ---------------------------------------------------------------------------
@@ -170,7 +172,7 @@ def _current_portfolio_symbols() -> set[str]:
 # Main
 # ---------------------------------------------------------------------------
 
-def run_trend_finder() -> None:
+def run_trend_finder(*, no_cap: bool = False) -> None:
     """Run the daily trend scan and write trend_candidates.json."""
     members = load_members()
     log.info("Scanning %d candidates for trend signals...", len(members))
@@ -221,13 +223,24 @@ def run_trend_finder() -> None:
             entry["volume_ratio"],
         )
 
-    payload = {
-        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
-        "candidates": top,
-    }
+    generated_at = datetime.now(tz=timezone.utc).isoformat()
+
+    # Archive both views unconditionally so a --no-cap run never loses the
+    # capped list, and a normal run never loses the full pre-cap list.
+    with _TREND_FULL_OUT.open("w") as fh:
+        json.dump({"generated_at": generated_at, "candidates": scored}, fh, indent=2)
+    log.info("Wrote %s (%d, uncapped)", _TREND_FULL_OUT, len(scored))
+
+    with _TREND_CAPPED_OUT.open("w") as fh:
+        json.dump({"generated_at": generated_at, "candidates": top}, fh, indent=2)
+    log.info("Wrote %s (%d, capped)", _TREND_CAPPED_OUT, len(top))
+
+    # Live file — the one load_screened_tickers()/research_loop.py actually reads.
+    live = scored if no_cap else top
+    payload = {"generated_at": generated_at, "candidates": live}
     with _TREND_OUT.open("w") as fh:
         json.dump(payload, fh, indent=2)
-    log.info("Wrote %s", _TREND_OUT)
+    log.info("Wrote %s (%d, %s) — this is the live file", _TREND_OUT, len(live), "uncapped" if no_cap else "capped")
 
     try:
         from logging_utils import emit_event
@@ -235,14 +248,30 @@ def run_trend_finder() -> None:
             "UNIVERSE_SIZE",
             job="trend_finder",
             severity="INFO",
-            message=f"trend candidates top={len(top)} of {len(scored)} scored",
-            metrics={"top_n": len(top), "scored": len(scored)},
+            message=f"trend candidates top={len(top)} of {len(scored)} scored (live={len(live)}, no_cap={no_cap})",
+            metrics={"top_n": len(top), "scored": len(scored), "live_count": len(live), "no_cap": no_cap},
         )
     except Exception:
         pass
 
 
 if __name__ == "__main__":
+    import argparse
+
     from logging_utils import job_context
+
+    parser = argparse.ArgumentParser(description="WaldoTrader daily trend finder")
+    parser.add_argument(
+        "--no-cap",
+        action="store_true",
+        help=(
+            "Skip TOP_N pruning — the live trend_candidates.json gets every symbol "
+            f"that passed the MIN_UPDAYS consistency gate, not just the top {TOP_N}. "
+            "The capped list is still archived separately (trend_candidates_capped.json), "
+            "and the full list is always archived too (trend_candidates_full.json) "
+            "regardless of this flag."
+        ),
+    )
+    args = parser.parse_args()
     with job_context("trend_finder"):
-        run_trend_finder()
+        run_trend_finder(no_cap=args.no_cap)

@@ -429,8 +429,19 @@ class ResearchLoop:
     """
 
     # ── Run-time guard constants ──────────────────────────────────────────
-    _DEFAULT_MAX_RUNS = 50        # hard cap for --runs in full mode
+    _DEFAULT_MAX_RUNS = 50        # hard cap for --runs in full mode (run_meta/run_per_candidate only)
     _DEFAULT_MAX_GRID = 200       # max auto-generated grid variants
+
+    # run()'s preserve/explore/exploit schedule (TR-x, 2026-07-25). Fixed counts,
+    # not a proportion of --runs: preserve is a single deterministic rerun per
+    # variant (results are byte-identical every time since no RNG is used in
+    # that mode — 10 reps was pure recompute waste, not more information).
+    # explore/exploit trimmed from 10/30 to keep total backtests (schedule x
+    # variants) within reach of consumer-grade hardware. --runs/--max-runs do
+    # NOT affect run() any more; they still apply to run_meta()/run_per_candidate().
+    _PRESERVE_RUNS = 1
+    _EXPLORE_RUNS = 5
+    _EXPLOIT_RUNS = 10
 
     def __init__(
         self,
@@ -496,11 +507,16 @@ class ResearchLoop:
                 )
         return 1.0  # Default baseline
 
-    def _load_champion_meta_config(self) -> Optional[Dict]:
-        """Load TR-4 meta_config genome from current_champion.json (or legacy wrap)."""
+    def _load_champion_meta_config(self, champion_file: Optional[Path] = None) -> Optional[Dict]:
+        """Load TR-4 meta_config genome from a champion file (or legacy wrap).
+
+        Defaults to the inter-strategy live file (current_champion.json);
+        pass meta's own intra-strategy file to seed run_meta()'s search from
+        its own best-ever genome instead of whatever's currently live.
+        """
         from strategies.meta_config import meta_config_from_champion
 
-        champion_file = self.output_dir / "current_champion.json"
+        champion_file = champion_file or (self.output_dir / "current_champion.json")
         if not champion_file.exists():
             return None
         try:
@@ -550,10 +566,21 @@ class ResearchLoop:
             variant_from_meta_config,
         )
 
+        schedule = (
+            ["preserve"] * self._PRESERVE_RUNS
+            + ["explore"] * self._EXPLORE_RUNS
+            + ["exploit"] * self._EXPLOIT_RUNS
+        )
+
         print(f"\n{'='*60}")
         print("RESEARCH LOOP — TR-4 Meta-Config Evolution")
         print(f"Champion Score: {self.champion_score:.3f}")
-        print(f"Iterations: {self.runs}")
+        print(
+            f"Total Iterations: {len(schedule)}  "
+            f"(preserve={self._PRESERVE_RUNS}, explore={self._EXPLORE_RUNS}, exploit={self._EXPLOIT_RUNS})"
+        )
+        if self.runs != len(schedule):
+            print(f"  Note: --runs={self.runs} is ignored by run_meta() — iteration count is fixed by the schedule above.")
         print(f"{'='*60}\n")
 
         self._load_market_data()
@@ -570,21 +597,24 @@ class ResearchLoop:
 
         print(f"Loaded {len(self.market_data)} symbols for meta portfolio backtest\n")
 
-        base_meta = self._load_champion_meta_config() or default_meta_config()
+        # Intra-strategy: meta grows from its OWN best-ever genome, not from
+        # whatever strategy currently happens to be live (which may not even
+        # be a meta champion — see _intra_champion_file docstring).
+        intra_meta_file = self._intra_champion_file(strategy="meta")
+        intra_champion_score = self._load_intra_champion_score(strategy="meta")
+        base_meta = self._load_champion_meta_config(champion_file=intra_meta_file) or default_meta_config()
         live_meta = normalize_meta_config(base_meta)
-        live_champion_score = self.champion_score
+        run_best_score = intra_champion_score
+
+        # Inter-strategy: the cross-family live score, tracked separately so
+        # promotion to current_champion.json only happens when meta beats
+        # whichever strategy is currently live, same "one at a time" rule as run().
+        inter_champion_score = self.champion_score
 
         all_results: List[Dict] = []
         keep_count = discard_count = crash_count = 0
 
-        for i in range(self.runs):
-            if i % 5 == 0:
-                mode = "preserve"
-            elif i % 5 == 1:
-                mode = "explore"
-            else:
-                mode = "exploit"
-
+        for i, mode in enumerate(schedule):
             candidate_meta = self._mutate_meta_config_for_run(live_meta, i, mode)
             variant = variant_from_meta_config(
                 candidate_meta, name=f"meta_genome_{i}_{mode}"
@@ -604,14 +634,17 @@ class ResearchLoop:
                 score = result.get("composite_score") or 0.0
                 if result.get("status") in ("timeout", "crash", "error"):
                     crash_count += 1
-                elif score > live_champion_score * (1 + self.champion_threshold) or (
-                    self.champion_threshold == 0.0 and score > live_champion_score
+                elif score > run_best_score * (1 + self.champion_threshold) or (
+                    self.champion_threshold == 0.0 and score > run_best_score
                 ):
                     result["status"] = "keep"
                     keep_count += 1
-                    live_champion_score = score
+                    run_best_score = score
                     live_meta = candidate_meta
-                    self._update_champion(result)
+                    self._update_intra_champion(result, strategy="meta")
+                    if score > inter_champion_score:
+                        self._update_champion(result)
+                        inter_champion_score = score
                 else:
                     result["status"] = "discard"
                     discard_count += 1
@@ -641,14 +674,14 @@ class ResearchLoop:
             "discard_count": discard_count,
             "crash_count": crash_count,
             "all_results": all_results,
-            "champion_score": live_champion_score,
+            "champion_score": run_best_score,
             "final_meta_config": live_meta,
         }
         self._print_structured_summary(summary)
         self._log_to_wiki(summary)
         print(
             f"\nTR-4 meta evolution done — keep={keep_count} discard={discard_count} "
-            f"crash={crash_count} champion={live_champion_score:.4f}"
+            f"crash={crash_count} intra-champion={run_best_score:.4f}"
         )
         return summary
 
@@ -729,7 +762,9 @@ class ResearchLoop:
         Three modes implement an evolutionary parameter search:
 
         preserve — return the base config unchanged.  Used as a stable
-            benchmark every 5th iteration so champion comparisons remain
+            benchmark (run() calls this once per variant, not repeatedly —
+            the result is deterministic so reruns add no information) so
+            champion comparisons remain
             anchored to a known reference point.
 
         exploit — mutate ±exploit_scale around the current champion's parameters.
@@ -1677,10 +1712,21 @@ class ResearchLoop:
         Returns:
             Summary dict with all results and statistics
         """
+        schedule = (
+            ["preserve"] * self._PRESERVE_RUNS
+            + ["explore"] * self._EXPLORE_RUNS
+            + ["exploit"] * self._EXPLOIT_RUNS
+        )
+
         print(f"\n{'='*60}")
         print(f"RESEARCH LOOP — Strategy: {self.strategy_name}")
         print(f"Champion Score: {self.champion_score:.3f}")
-        print(f"Total Runs: {self.runs}")
+        print(
+            f"Total Iterations: {len(schedule)}  "
+            f"(preserve={self._PRESERVE_RUNS}, explore={self._EXPLORE_RUNS}, exploit={self._EXPLOIT_RUNS})"
+        )
+        if self.runs != len(schedule):
+            print(f"  Note: --runs={self.runs} is ignored by run() — iteration count is fixed by the schedule above.")
         print(f"{'='*60}\n")
 
         # Load variants
@@ -1720,26 +1766,23 @@ class ResearchLoop:
         discard_count = 0
         crash_count = 0
 
-        # Evolutionary search state — champion params updated mid-run when a
-        # result beats the current best, so exploit mutations home in on the
-        # winning region as the run progresses.
-        champion_params = self._load_champion_params()
-        live_champion_score = self.champion_score
+        # Evolutionary search state — compared/mutated against this strategy's
+        # OWN intra-strategy champion, not the inter-strategy live one (which
+        # may belong to another strategy and shares none of this strategy's
+        # parameter keys — exploit mode would silently degrade to explore
+        # against it). champion params updated mid-run when a result beats
+        # the current intra-strategy best, so exploit mutations home in on
+        # the winning region.
+        intra_champion_score = self._load_intra_champion_score()
+        champion_params = self._load_intra_champion_params()
+        run_best_score = intra_champion_score
 
-        # Run iterations
-        for i in range(self.runs):
-            # Determine mutation mode for this iteration:
-            #   preserve (every 5th): re-run base config as a stable benchmark
-            #   explore  (every 5th+1): large ±50% mutation from base — discovery
-            #   exploit  (remainder): small ±15% mutation from champion — refinement
-            if i % 5 == 0:
-                mode = "preserve"
-            elif i % 5 == 1:
-                mode = "explore"
-            else:
-                mode = "exploit"
-
-            print(f"\n--- Iteration {i+1}/{self.runs} [{mode}] ---")
+        # Run iterations — mode comes from the fixed schedule built above
+        # (preserve first, so the benchmark check runs before the budget is
+        # spent on explore/exploit; order otherwise doesn't matter since each
+        # mode's mutations are independent of iteration position).
+        for i, mode in enumerate(schedule):
+            print(f"\n--- Iteration {i+1}/{len(schedule)} [{mode}] ---")
 
             for v_idx, variant in enumerate(variants):
                 # Diversity guard: in exploit mode force the first variant per
@@ -1765,8 +1808,8 @@ class ResearchLoop:
 
                 # Update in-run champion for exploit mutations
                 result_score = result.get("composite_score") or 0.0
-                if result_score > live_champion_score:
-                    live_champion_score = result_score
+                if result_score > run_best_score:
+                    run_best_score = result_score
                     champion_params = dict(mutated["changes"])
 
                 # Save JSON result (champion-only; others get an index row)
@@ -1815,18 +1858,37 @@ class ResearchLoop:
                 f"(Sharpe={best.get('sharpe', 0):.3f}, run_id: {best.get('run_id')})"
             )
 
-            # Update champion if best is better
-            found_new_champion = best.get("composite_score", 0) > self.champion_score
-            if found_new_champion:
+            # Intra-strategy champion: this strategy's own best-ever, judged
+            # against its own history (fair comparison — same parameter keys, same scale).
+            best_score = best.get("composite_score", 0)
+            found_new_intra_champion = best_score > intra_champion_score
+            if found_new_intra_champion:
                 print(
-                    f"New champion! Score {best.get('composite_score', 0):.4f} "
-                    f"> {self.champion_score:.4f}"
+                    f"New intra-strategy champion for {self.strategy_name}! Score "
+                    f"{best_score:.4f} > {intra_champion_score:.4f}"
                 )
-                self._update_champion(best)
+                self._update_intra_champion(best)
+
+                # Inter-strategy promotion: one strategy live at a time, same as
+                # before — promote only if this also beats whichever strategy is
+                # currently live (self.champion_score, from the inter-strategy file).
+                if best_score > self.champion_score:
+                    print(
+                        f"New inter-strategy (live) champion! {self.strategy_name} score "
+                        f"{best_score:.4f} > current live score {self.champion_score:.4f}"
+                    )
+                    self._update_champion(best)
+                else:
+                    print(
+                        f"Intra-strategy improvement only — {best_score:.4f} does not beat "
+                        f"current live score {self.champion_score:.4f}; not promoted."
+                    )
 
             # Adaptive mutation bounds: shrink when we found a champion (refine),
-            # grow when we didn't (escape local optima).
-            self._save_mutation_bounds(new_champion=found_new_champion)
+            # grow when we didn't (escape local optima). Based on INTRA-strategy
+            # progress — a strategy that's behind live but still improving against
+            # its own history should still refine its search, not treat every run as a miss.
+            self._save_mutation_bounds(new_champion=found_new_intra_champion)
 
         # Compute sweep cost metrics (elapsed + variant composition) for observability
         metrics = self._compute_sweep_metrics(all_results, variants)
@@ -1835,7 +1897,7 @@ class ResearchLoop:
         summary = {
             "session_id": self.session_id,
             "strategy": self.strategy_name,
-            "total_runs": self.runs,
+            "total_runs": len(schedule),
             "variants_tested": len(variants),
             "variant_sources": {"json": metrics["variants_json"], "grid": metrics["variants_grid"]},
             "timing": metrics,
@@ -2005,10 +2067,21 @@ class ResearchLoop:
 
         Returns a summary dict compatible with run().
         """
+        schedule = (
+            ["preserve"] * self._PRESERVE_RUNS
+            + ["explore"] * self._EXPLORE_RUNS
+            + ["exploit"] * self._EXPLOIT_RUNS
+        )
+
         print(f"\n{'='*60}")
         print("RESEARCH LOOP — Per-Candidate Family Selector")
         print(f"Champion Score: {self.champion_score:.3f}")
-        print(f"Iterations per symbol-variant pair: {self.runs}")
+        print(
+            f"Iterations per family: {len(schedule)}  "
+            f"(preserve={self._PRESERVE_RUNS}, explore={self._EXPLORE_RUNS}, exploit={self._EXPLOIT_RUNS})"
+        )
+        if self.runs != len(schedule):
+            print(f"  Note: --runs={self.runs} is ignored by run_per_candidate() — iteration count is fixed by the schedule above.")
         print(f"{'='*60}\n")
 
         # ── 1. Load all market data ──────────────────────────────────────
@@ -2096,14 +2169,7 @@ class ResearchLoop:
 
             print(f"\n── Family: {family} ({len(portfolio_data)} symbols) ──")
 
-            for i in range(self.runs):
-                if i % 5 == 0:
-                    mode = "preserve"
-                elif i % 5 == 1:
-                    mode = "explore"
-                else:
-                    mode = "exploit"
-
+            for i, mode in enumerate(schedule):
                 for v_idx, variant in enumerate(variants):
                     effective_mode = mode
                     if mode == "exploit" and v_idx == 0:
@@ -2185,7 +2251,7 @@ class ResearchLoop:
             "regimes": regimes,
             "momentum_portfolio": list(momentum_portfolio.keys()),
             "mean_rev_portfolio": list(mean_rev_portfolio.keys()),
-            "total_runs": self.runs,
+            "total_runs": len(schedule),
             "variants_tested": len(variants),
             "variant_sources": {"json": metrics["variants_json"], "grid": metrics["variants_grid"]},
             "timing": metrics,
@@ -2209,10 +2275,9 @@ class ResearchLoop:
 
         return summary
 
-    def _update_champion(self, result: Dict):
-        """Update the champion file with new best result."""
-        champion_file = self.output_dir / "current_champion.json"
-
+    def _build_champion_payload(self, result: Dict) -> Dict:
+        """Build the champion JSON payload from a run result. Shared by the
+        live (global) and local (per-strategy) champion writers."""
         variant_cfg = result.get("variant_config") or {}
         # TR-4: prefer explicit meta_config on the result, else from variant.
         meta_cfg = result.get("meta_config")
@@ -2254,6 +2319,88 @@ class ResearchLoop:
             from strategies.meta_config import normalize_meta_config
 
             champion_data["meta_config"] = normalize_meta_config(meta_cfg)
+
+        return champion_data
+
+    def _intra_champion_file(self, strategy: Optional[str] = None) -> Path:
+        """Intra-strategy champion file — current_champion_{strategy}.json.
+
+        Each strategy family (mean_reversion, momentum, meta) is compared and
+        mutated against its OWN history here, never against another family's
+        score/params (those aren't comparable — different parameter keys/shape,
+        see _mutate_variant's exploit-mode dedup). This is what run()/run_meta()
+        read and write to grow independently. current_champion.json (no suffix)
+        is the separate inter-strategy champion — the single file live_executor.py
+        reads, updated only when a strategy's intra champion also beats whichever
+        strategy currently holds that cross-family comparison (see run()/run_meta()).
+
+        strategy defaults to self.strategy_name, but callers running a family
+        that doesn't use strategy_name for its own identity (run_meta() leaves
+        strategy_name at an inert leaf value — see scheduled_research.py) must
+        pass it explicitly to avoid colliding with that leaf's own file.
+        """
+        return self.output_dir / f"current_champion_{strategy or self.strategy_name}.json"
+
+    def _load_intra_champion_score(self, strategy: Optional[str] = None) -> float:
+        """Load a strategy's own intra-strategy champion score (see _intra_champion_file)."""
+        intra_file = self._intra_champion_file(strategy)
+        if intra_file.exists():
+            try:
+                with open(intra_file) as f:
+                    data = json.load(f)
+                return data.get("composite_score") or data.get("portfolio_sharpe") or 1.0
+            except Exception:
+                _logger.error(
+                    "Failed to load intra-strategy champion score from %s — using default 1.0",
+                    intra_file,
+                    exc_info=True,
+                )
+        return 1.0
+
+    def _load_intra_champion_params(self, strategy: Optional[str] = None) -> Optional[Dict]:
+        """Load a strategy's own intra-strategy champion params, for exploit-mode
+        mutation. Leaf strategies only — meta's genome lives under 'meta_config',
+        not 'params'; see _load_champion_meta_config."""
+        intra_file = self._intra_champion_file(strategy)
+        if intra_file.exists():
+            try:
+                with open(intra_file) as f:
+                    data = json.load(f)
+                return data.get("params") or data.get("changes") or None
+            except Exception:
+                pass
+        return None
+
+    def _update_intra_champion(self, result: Dict, strategy: Optional[str] = None) -> None:
+        """Write a strategy's own intra-strategy champion file (self-improvement,
+        not necessarily promoted to the inter-strategy live file — see run()/run_meta())."""
+        intra_file = self._intra_champion_file(strategy)
+        champion_data = self._build_champion_payload(result)
+        with open(intra_file, 'w') as f:
+            json.dump(champion_data, f, indent=2)
+        print(f"Intra-strategy champion updated ({champion_data.get('strategy')}): {intra_file}")
+        try:
+            emit_event(
+                "INTRA_CHAMPION_OK",
+                job="research_loop",
+                severity="INFO",
+                message=f"intra-strategy champion improved for {champion_data.get('strategy')}",
+                run_id=champion_data.get("run_id"),
+                metrics={
+                    "strategy": champion_data.get("strategy"),
+                    "composite_score": champion_data.get("composite_score"),
+                },
+            )
+        except Exception:
+            pass
+
+    def _update_champion(self, result: Dict):
+        """Update the inter-strategy (live) champion file (current_champion.json)
+        — the one live_executor.py reads. Called for real promotions only; see
+        run()/run_meta() for the intra-vs-inter comparison that decides whether
+        to call this."""
+        champion_file = self.output_dir / "current_champion.json"
+        champion_data = self._build_champion_payload(result)
 
         with open(champion_file, 'w') as f:
             json.dump(champion_data, f, indent=2)

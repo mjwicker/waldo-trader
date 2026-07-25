@@ -3,13 +3,21 @@
 WaldoTrader screener — weekly stable candidate pool.
 
 Downloads S&P 500, Nasdaq 100, Dow 30, and S&P 600 SmallCap member lists from
-Wikipedia (cached for 7 days), applies stability filters to 60 days of price
-history, and writes up to 20 stocks (max 4 per GICS sector) to
-waldotrader_data/stable_candidates.json.
+Wikipedia (cached for 7 days), adds the top-weighted names from BlackRock's
+aggregate 13F holdings (see blackrock_universe.py), applies stability filters
+to 60 days of price history, and writes up to 20 stocks (max 4 per GICS
+sector, MAX_CANDIDATES/MAX_PER_SECTOR) to waldotrader_data/stable_candidates.json.
+Every symbol that merely passes the stability filter (pre-cap) is always
+archived to stable_candidates_full.json; the capped list is also archived
+separately to stable_candidates_capped.json. Pass --no-cap to make the full
+list the live one instead of the capped one.
 
 S&P 600 is the free small-cap expansion (Russell 2000-class exposure). A full
 official Russell 2000 membership file is not reliably available without
-vendor/API access; S&P 600 is the open substitute used here.
+vendor/API access; S&P 600 is the open substitute used here. The BlackRock
+universe (waldotrader_data/blackrock_sector_cache.json, built separately by
+blackrock_universe.py) widens coverage further and skews fresher than
+Wikipedia's index tables, at the cost of not being tied to one named index.
 
 Intended to be run weekly (Sunday before research run):
   30 17 * * 0  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && \\
@@ -46,6 +54,8 @@ _DATA_DIR = _REPO / "waldotrader_data"
 _CACHE_DIR = _REPO / "data"
 _MEMBER_CACHE = _DATA_DIR / "index_members_cache.json"
 _CANDIDATES_OUT = _DATA_DIR / "stable_candidates.json"
+_CANDIDATES_FULL_OUT = _DATA_DIR / "stable_candidates_full.json"
+_CANDIDATES_CAPPED_OUT = _DATA_DIR / "stable_candidates_capped.json"
 _DATA_DIR.mkdir(exist_ok=True)
 _CACHE_DIR.mkdir(exist_ok=True)
 
@@ -168,6 +178,24 @@ def _fetch_sp600_smallcap() -> list[dict[str, str]]:
     return out
 
 
+def _fetch_blackrock_universe() -> list[dict[str, str]]:
+    """
+    Read the pre-built BlackRock sector cache (waldotrader_data/blackrock_sector_cache.json).
+
+    Built separately by blackrock_universe.py, which does a slow one-off
+    per-symbol yfinance .info lookup for the top-weighted BlackRock 13F
+    holdings — not something to redo live in a 7-day Wikipedia refresh cycle.
+    Returns [] if the build has not been run yet.
+    """
+    cache_path = _DATA_DIR / "blackrock_sector_cache.json"
+    if not cache_path.exists():
+        log.info("  Blackrock universe: no cache found (run blackrock_universe.py first) — skipping")
+        return []
+    with cache_path.open() as fh:
+        cache = json.load(fh)
+    return [{"symbol": sym, "sector": entry["sector"]} for sym, entry in cache.items()]
+
+
 def load_or_refresh_members(*, force: bool = False) -> list[dict[str, str]]:
     """
     Return deduplicated member list (symbol + sector) for:
@@ -186,7 +214,7 @@ def load_or_refresh_members(*, force: bool = False) -> list[dict[str, str]]:
                 cached = json.load(fh)
             return [m for m in cached if m["symbol"] not in _EXCLUDED_SYMBOLS]
 
-    log.info("Fetching index member lists from Wikipedia...")
+    log.info("Fetching index member lists...")
     members: dict[str, str] = {}  # symbol → sector (dedup by symbol)
 
     fetchers = [
@@ -194,6 +222,7 @@ def load_or_refresh_members(*, force: bool = False) -> list[dict[str, str]]:
         (_fetch_nasdaq100, "Nasdaq 100"),
         (_fetch_dow30, "Dow 30"),
         (_fetch_sp600_smallcap, "S&P 600 SmallCap"),
+        (_fetch_blackrock_universe, "Blackrock Universe"),
     ]
     for fetcher, name in fetchers:
         try:
@@ -291,7 +320,7 @@ def _flag_review_positions(scored_set: set[str]) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
-def run_screener(*, force_members: bool = False) -> None:
+def run_screener(*, force_members: bool = False, no_cap: bool = False) -> None:
     """Run the full weekly screening pass and write stable_candidates.json."""
     members = load_or_refresh_members(force=force_members)
     log.info("Screening %d candidates for stability...", len(members))
@@ -349,13 +378,24 @@ def run_screener(*, force_members: bool = False) -> None:
 
     _flag_review_positions(scored_set={e["symbol"] for e in scored})
 
-    payload = {
-        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
-        "stocks": selected,
-    }
+    generated_at = datetime.now(tz=timezone.utc).isoformat()
+
+    # Archive both views unconditionally so a --no-cap run never loses the
+    # capped list, and a normal run never loses the full pre-cap list.
+    with _CANDIDATES_FULL_OUT.open("w") as fh:
+        json.dump({"generated_at": generated_at, "stocks": scored}, fh, indent=2)
+    log.info("Wrote %s (%d, uncapped)", _CANDIDATES_FULL_OUT, len(scored))
+
+    with _CANDIDATES_CAPPED_OUT.open("w") as fh:
+        json.dump({"generated_at": generated_at, "stocks": selected}, fh, indent=2)
+    log.info("Wrote %s (%d, capped)", _CANDIDATES_CAPPED_OUT, len(selected))
+
+    # Live file — the one load_screened_tickers()/research_loop.py actually reads.
+    live = scored if no_cap else selected
+    payload = {"generated_at": generated_at, "stocks": live}
     with _CANDIDATES_OUT.open("w") as fh:
         json.dump(payload, fh, indent=2)
-    log.info("Wrote %s", _CANDIDATES_OUT)
+    log.info("Wrote %s (%d, %s) — this is the live file", _CANDIDATES_OUT, len(live), "uncapped" if no_cap else "capped")
 
     try:
         from logging_utils import emit_event
@@ -363,11 +403,13 @@ def run_screener(*, force_members: bool = False) -> None:
             "UNIVERSE_SIZE",
             job="screener",
             severity="INFO",
-            message=f"stable candidates={len(selected)} of {len(members)} screened",
+            message=f"stable candidates={len(selected)} of {len(members)} screened (live={len(live)}, no_cap={no_cap})",
             metrics={
                 "selected": len(selected),
                 "passed_filter": len(scored),
                 "total_screened": len(members),
+                "live_count": len(live),
+                "no_cap": no_cap,
             },
         )
     except Exception:
@@ -385,6 +427,17 @@ if __name__ == "__main__":
         action="store_true",
         help="Ignore index_members_cache age and re-fetch Wikipedia lists (e.g. after adding S&P 600)",
     )
+    parser.add_argument(
+        "--no-cap",
+        action="store_true",
+        help=(
+            "Skip MAX_CANDIDATES/MAX_PER_SECTOR pruning — the live stable_candidates.json "
+            "gets every symbol that passed the stability filter, not just the top "
+            f"{MAX_CANDIDATES}. The capped list is still archived separately "
+            "(stable_candidates_capped.json), and the full list is always archived too "
+            "(stable_candidates_full.json) regardless of this flag."
+        ),
+    )
     args = parser.parse_args()
     with job_context("screener"):
-        run_screener(force_members=args.force_members)
+        run_screener(force_members=args.force_members, no_cap=args.no_cap)

@@ -297,7 +297,7 @@ def test_run_per_candidate_sets_mode_indicator(temp_results, monkeypatch, minima
 # ════════════════════════════════════════════════════════════════════════════
 
 def test_run_per_candidate_multiple_iterations(temp_results, monkeypatch, minimal_tickers):
-    """With runs=3, should run 3 iterations per symbol."""
+    """Iteration count is fixed by the preserve/explore/exploit schedule (not --runs)."""
     loop = ResearchLoop(strategy_name="momentum", runs=3, output_dir=temp_results)
 
     def fake_download(tickers):
@@ -309,10 +309,11 @@ def test_run_per_candidate_multiple_iterations(temp_results, monkeypatch, minima
 
     summary = loop.run_per_candidate()
 
-    # With 2 symbols and 3 iterations, and assuming >1 variant per family,
-    # total_runs should be at least 3 (one per symbol per iteration)
-    assert summary["total_runs"] == 3, \
-        f"Expected total_runs=3 for runs=3, got {summary['total_runs']}"
+    # total_runs is fixed by the preserve/explore/exploit schedule, independent
+    # of the runs= constructor arg (which run_per_candidate() no longer reads).
+    expected = loop._PRESERVE_RUNS + loop._EXPLORE_RUNS + loop._EXPLOIT_RUNS
+    assert summary["total_runs"] == expected, \
+        f"Expected total_runs={expected} (fixed schedule), got {summary['total_runs']}"
 
 
 # ════════════════════════════════════════════════════════════════════════════
