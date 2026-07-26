@@ -16,6 +16,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import random
 import sys
 import time
 import uuid
@@ -73,6 +74,10 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         "weights",
         # Research meta-params (TR-F6): control loop behaviour, not strategy params
         "focus_strategy", "min_improvement",
+        # Keltner Channel band type (T-TRADER-KELTNER-1): config-driven alternate
+        # to Bollinger, not a separate strategy family. Keep these out of
+        # Bollinger-only variant JSONs and vice versa.
+        "band_type", "keltner_ema_period", "keltner_atr_period", "keltner_mult",
     },
     "momentum": {
         "fast_ma", "slow_ma", "momentum_period", "min_momentum",
@@ -84,6 +89,9 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         # Dust floor (T-TRIM-FLOOR-1, 2026-07-24): forces a full close instead
         # of an endless partial trim once the remainder is economically dead.
         "min_position_value",
+        # Cross-sectional momentum (T-TRADER-XSMOM-1): rank-the-basket
+        # reformulation of naked single-asset momentum, gated to entries only.
+        "cross_sectional", "xs_lookback", "xs_top_n",
     },
 }
 
@@ -218,6 +226,12 @@ def _build_strategy_instance(variant_config: Dict):
             # $ value, a trim converts to a full close instead of decaying
             # the position toward zero forever.
             "min_position_value": changes.get("min_position_value", 5.0),
+            # Cross-sectional momentum (T-TRADER-XSMOM-1) — threaded through
+            # here or these keys silently no-op, same failure mode as
+            # stop_loss_percent's history noted above.
+            "cross_sectional": changes.get("cross_sectional", False),
+            "xs_lookback": changes.get("xs_lookback", 20),
+            "xs_top_n": changes.get("xs_top_n", 5),
         }
         return MomentumStrategy(config)
     else:
@@ -239,15 +253,166 @@ def _build_strategy_instance(variant_config: Dict):
             # Multi-timeframe alignment (TR-F3)
             "multi_timeframe": changes.get("multi_timeframe", False),
             "timeframes": changes.get("timeframes", ["daily"]),
+            # Keltner Channel band type (T-TRADER-KELTNER-1) — see _RECOGNIZED_KEYS
+            # comment above; threaded through here or these keys silently no-op,
+            # same failure mode as stop_loss_percent's history noted above.
+            "band_type": changes.get("band_type", "bollinger"),
+            "keltner_ema_period": changes.get("keltner_ema_period", 20),
+            "keltner_atr_period": changes.get("keltner_atr_period", 10),
+            "keltner_mult": changes.get("keltner_mult", 2.0),
         }
         return MeanReversionStrategy(config)
 
 
-def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> Dict[str, Any]:
-    """Run a real backtest using the Backtester class."""
+def _run_walk_forward_split(
+    variant_config: Dict, hist_data: Dict[str, Dict], train_frac: float = 0.7
+) -> Dict[str, Any]:
+    """Anchored train/test split for walk-forward validation (T-TRADER-WALKFWD-1).
+
+    Not a lookahead-bias fix — Backtester.run() already processes bars
+    strictly sequentially (see backtest.py). This checks something different:
+    whether a variant's already-chosen parameters (mutation/exploration already
+    happens at the ResearchLoop iteration level, not here) hold up on a later,
+    genuinely unseen chunk of history, the same "build/tune on an older chunk,
+    test on a newer chunk" idea from the external mass-backtest research that
+    motivated this.
+
+    Builds a FRESH strategy instance and a FRESH Backtester per split —
+    MomentumStrategy keeps per-symbol state (entry_prices/peak_prices/
+    last_exit_time) across bars that Backtester.run() does NOT reset (it only
+    resets its own state and strategy.current_positions), so reusing one
+    strategy object across both splits would leak in-sample state into the
+    out-of-sample run.
+
+    Single anchored split, not multi-fold rolling — real cached history is
+    ~1250 bars/symbol (5y CSVs), so a 70/30 split leaves ~375 test bars, thin
+    enough that this is a sanity gate, not a precise score.
+    """
+    from backtest import Backtester
+
+    train_data: Dict[str, Dict] = {}
+    test_data: Dict[str, Dict] = {}
+    for symbol, data in hist_data.items():
+        prices = data.get("prices", [])
+        n = len(prices)
+        if n < 20:  # too short to split into two meaningful halves
+            continue
+        split_idx = int(n * train_frac)
+        if split_idx < 10 or (n - split_idx) < 10:
+            continue
+        train_data[symbol] = {
+            "prices": prices[:split_idx],
+            "volumes": data.get("volumes", [])[:split_idx],
+            "timestamps": data.get("timestamps", [])[:split_idx],
+        }
+        test_data[symbol] = {
+            "prices": prices[split_idx:],
+            "volumes": data.get("volumes", [])[split_idx:],
+            "timestamps": data.get("timestamps", [])[split_idx:],
+        }
+
+    changes = variant_config.get("changes", {})
+
+    def _score(split_data: Dict[str, Dict]) -> Optional[float]:
+        if not split_data:
+            return None
+        strategy = _build_strategy_instance(variant_config)
+        bt = Backtester(
+            strategy=strategy,
+            dry_run=True,
+            initial_capital=SIMULATED_CAPITAL,
+            position_size_adjustment=changes.get("position_size_adjustment", "equal"),
+            dynamic_allocation=changes.get("dynamic_allocation", "equal"),
+            growth_base=float(changes.get("growth_base", 1.0)),
+        )
+        result = bt.run(split_data)
+        return result.get("metrics", {}).get("sharpe_ratio", 0.0)
+
+    is_sharpe = _score(train_data)
+    oos_sharpe = _score(test_data)
+
+    is_oos_ratio = None
+    if is_sharpe is not None and oos_sharpe is not None and is_sharpe != 0:
+        is_oos_ratio = oos_sharpe / is_sharpe
+
+    return {"is_sharpe": is_sharpe, "oos_sharpe": oos_sharpe, "is_oos_ratio": is_oos_ratio}
+
+
+def _bootstrap_stress_test(
+    trades: List[Dict[str, Any]], n_resamples: int = 500, seed: int = 42
+) -> Dict[str, Any]:
+    """Post-hoc robustness check via trade-P&L reshuffling — no backtest re-run
+    needed (T-TRADER-BOOTSTRAP-1).
+
+    Resamples the realized trade P&L sequence with replacement `n_resamples`
+    times, rebuilds a cumulative equity path from SIMULATED_CAPITAL for each
+    resample, and reports outcome percentiles across resamples. Mirrors the
+    external mass-backtest research methodology that motivated this: reshuffle
+    realized trades to see whether a result depended on the one lucky sequence
+    the market actually produced, or holds up across alternate orderings too.
+
+    Caveat: operates on realized trade P&L only, not the per-bar equity curve
+    Backtester._calculate_metrics uses for its own Sharpe/max-drawdown — a
+    bootstrap Sharpe here would not be directly comparable to result["sharpe"].
+    Report percentile outcomes (terminal return, drawdown) instead of a
+    bootstrap Sharpe, and treat this as an additive robustness signal, not a
+    replacement for the existing composite_score.
+    """
+    pnls = [t.get("pnl", 0.0) for t in trades if t.get("action") == "sell"]
+    if not pnls:
+        return {
+            "bootstrap_n": 0,
+            "bootstrap_p05_return_pct": None,
+            "bootstrap_prob_loss": None,
+            "bootstrap_median_max_drawdown_pct": None,
+        }
+
+    rng = random.Random(seed)
+    n = len(pnls)
+    terminal_returns: List[float] = []
+    max_drawdowns: List[float] = []
+    for _ in range(n_resamples):
+        equity = SIMULATED_CAPITAL
+        peak = equity
+        max_dd = 0.0
+        for _i in range(n):
+            equity += pnls[rng.randrange(n)]
+            peak = max(peak, equity)
+            if peak > 0:
+                max_dd = max(max_dd, (peak - equity) / peak)
+        terminal_returns.append((equity - SIMULATED_CAPITAL) / SIMULATED_CAPITAL * 100.0)
+        max_drawdowns.append(max_dd * 100.0)
+
+    terminal_returns.sort()
+    max_drawdowns.sort()
+    p05_idx = max(0, int(0.05 * n_resamples) - 1)
+    median_idx = n_resamples // 2
+
+    return {
+        "bootstrap_n": n_resamples,
+        "bootstrap_p05_return_pct": round(terminal_returns[p05_idx], 4),
+        "bootstrap_prob_loss": round(sum(1 for r in terminal_returns if r < 0) / n_resamples, 4),
+        "bootstrap_median_max_drawdown_pct": round(max_drawdowns[median_idx], 4),
+    }
+
+
+def _run_real_backtest(
+    variant_config: Dict, market_data: Dict, run_id: str, walk_forward: bool = False
+) -> Dict[str, Any]:
+    """Run a real backtest using the Backtester class.
+
+    walk_forward=True additionally runs the anchored train/test split
+    (_run_walk_forward_split) — off by default so it doesn't add cost to
+    every existing call site; see the WaldoTrader thread's plan for why this
+    is opt-in rather than always-on (roughly 2x the backtest cost per call,
+    which multiplies across a 16-iteration x N-variant sweep). Bootstrap
+    stress-testing (_bootstrap_stress_test) is always run when trades exist —
+    it's cheap (pure resampling of an already-computed trade list, no new
+    backtest), so there's no reason to gate it.
+    """
     try:
         from backtest import Backtester
-        
+
         hist_data = _convert_yfinance_to_backtest_format(market_data)
         
         if not hist_data:
@@ -302,6 +467,25 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
         )
         trade_profile = compute_trade_profile(trades)
 
+        # Bootstrap stress test (T-TRADER-BOOTSTRAP-1): always run when trades
+        # exist — cheap, pure resampling of the trade list already computed
+        # above, no new backtest. See _bootstrap_stress_test docstring for why
+        # this is not directly comparable to `sharpe` above.
+        bootstrap = _bootstrap_stress_test(trades) if trades else {
+            "bootstrap_n": 0,
+            "bootstrap_p05_return_pct": None,
+            "bootstrap_prob_loss": None,
+            "bootstrap_median_max_drawdown_pct": None,
+        }
+
+        # Walk-forward validation (T-TRADER-WALKFWD-1): opt-in only — see
+        # _run_real_backtest docstring for the cost rationale.
+        walk_forward_result = (
+            _run_walk_forward_split(variant_config, hist_data) if walk_forward else {
+                "is_sharpe": None, "oos_sharpe": None, "is_oos_ratio": None,
+            }
+        )
+
         return {
             "run_id": run_id,
             "strategy": variant_config.get("strategy", "unknown"),
@@ -321,7 +505,9 @@ def _run_real_backtest(variant_config: Dict, market_data: Dict, run_id: str) -> 
             "trades": trades,
             "trade_profile": trade_profile,
             "variant_config": variant_config,
-            "status": "completed"
+            "status": "completed",
+            **bootstrap,
+            **walk_forward_result,
         }
     except Exception as e:
         import traceback
@@ -849,6 +1035,10 @@ class ResearchLoop:
                                 clamped = max(self._BB_LENGTH_FLOOR, int(clamped))
                             elif k == "bb_std":
                                 clamped = max(self._BB_STD_FLOOR, clamped)
+                            elif k == "keltner_ema_period":
+                                clamped = max(self._KELTNER_EMA_PERIOD_FLOOR, int(clamped))
+                            elif k == "keltner_mult":
+                                clamped = max(self._KELTNER_MULT_FLOOR, clamped)
                         if base_val == 0:
                             break  # can't meaningfully dedup against zero
                         if abs(clamped - base_val) / abs(base_val) >= 0.05:
@@ -892,6 +1082,16 @@ class ResearchLoop:
                 changes["bb_length"] = max(self._BB_LENGTH_FLOOR, int(changes["bb_length"]))
             if "bb_std" in changes:
                 changes["bb_std"] = max(self._BB_STD_FLOOR, changes["bb_std"])
+            # Keltner equivalents — only meaningful on band_type="keltner"
+            # variants, but harmless to apply unconditionally (Bollinger
+            # variants don't carry these keys, so the `in changes` guard
+            # is a no-op for them).
+            if "keltner_ema_period" in changes:
+                changes["keltner_ema_period"] = max(
+                    self._KELTNER_EMA_PERIOD_FLOOR, int(changes["keltner_ema_period"])
+                )
+            if "keltner_mult" in changes:
+                changes["keltner_mult"] = max(self._KELTNER_MULT_FLOOR, changes["keltner_mult"])
 
         mutated["name"] = f"{variant.get('name', 'variant')}_{iteration}"
         return mutated
@@ -1359,6 +1559,17 @@ class ResearchLoop:
             "median_hold_days": tp.get("median_hold_days"),
             "pct_holds_lt_2d": tp.get("pct_holds_lt_2d"),
             "trades_per_year": tp.get("trades_per_year"),
+            # T-TRADER-WALKFWD-1 / T-TRADER-BOOTSTRAP-1: None when walk_forward
+            # wasn't requested for this run (opt-in, see _run_real_backtest) or
+            # when there were no trades to bootstrap — visible here rather than
+            # computed and discarded, per the observability rule that new
+            # validation signals must actually surface in sweep history.
+            "is_sharpe": result.get("is_sharpe"),
+            "oos_sharpe": result.get("oos_sharpe"),
+            "is_oos_ratio": result.get("is_oos_ratio"),
+            "bootstrap_p05_return_pct": result.get("bootstrap_p05_return_pct"),
+            "bootstrap_prob_loss": result.get("bootstrap_prob_loss"),
+            "bootstrap_median_max_drawdown_pct": result.get("bootstrap_median_max_drawdown_pct"),
         }
         index_path = self.output_dir / f"index_{self.session_id}.jsonl"
         with open(index_path, "a") as f:
@@ -1405,16 +1616,23 @@ class ResearchLoop:
         # Define columns
         columns = [
             "run_id", "strategy", "params_hash", "sharpe", "max_dd",
-            "win_rate", "profit_factor", "total_return", "status"
+            "win_rate", "profit_factor", "total_return", "status",
+            # T-TRADER-WALKFWD-1 / T-TRADER-BOOTSTRAP-1: empty string when not
+            # applicable (walk_forward opt-in not requested, or no trades to
+            # bootstrap) rather than silently omitted — see _append_index_row.
+            "oos_sharpe", "is_oos_ratio", "bootstrap_p05_return_pct", "bootstrap_prob_loss",
         ]
-        
+
         # Check if file exists to determine if we need header
         file_exists = filepath.exists()
-        
+
+        def _fmt_opt(v: Any) -> str:
+            return f"{v:.4f}" if isinstance(v, (int, float)) else ""
+
         with open(filepath, 'a') as f:
             if not file_exists:
                 f.write("\t".join(columns) + "\n")
-            
+
             for result in results:
                 row = [
                     result.get("run_id", ""),
@@ -1425,7 +1643,11 @@ class ResearchLoop:
                     f"{result.get('win_rate', 0):.4f}",
                     f"{result.get('profit_factor', 0):.4f}",
                     f"{result.get('total_return', 0):.4f}",
-                    result.get("status", "unknown")
+                    result.get("status", "unknown"),
+                    _fmt_opt(result.get("oos_sharpe")),
+                    _fmt_opt(result.get("is_oos_ratio")),
+                    _fmt_opt(result.get("bootstrap_p05_return_pct")),
+                    _fmt_opt(result.get("bootstrap_prob_loss")),
                 ]
                 f.write("\t".join(row) + "\n")
         
@@ -1482,6 +1704,11 @@ class ResearchLoop:
     # the Bollinger-band signal fires.
     _BB_LENGTH_FLOOR = 5
     _BB_STD_FLOOR = 0.5
+    # Keltner Channel floors (T-TRADER-KELTNER-1) — same trade-frequency
+    # exposure as bb_length/bb_std above: a too-short EMA or too-tight
+    # multiplier makes the band-touch signal fire almost every bar.
+    _KELTNER_EMA_PERIOD_FLOOR = 5
+    _KELTNER_MULT_FLOOR = 0.5
 
     def _validate_trade_count(self, result: Dict) -> str:
         """
@@ -1589,6 +1816,23 @@ class ResearchLoop:
             if bb_std is not None and bb_std < self._BB_STD_FLOOR:
                 raise AssertionError(
                     f"bb_std={bb_std} below structural floor {self._BB_STD_FLOOR}"
+                )
+
+            keltner_ema_period = changes.get("keltner_ema_period")
+            keltner_mult = changes.get("keltner_mult")
+
+            if (
+                keltner_ema_period is not None
+                and keltner_ema_period < self._KELTNER_EMA_PERIOD_FLOOR
+            ):
+                raise AssertionError(
+                    f"keltner_ema_period={keltner_ema_period} below structural floor "
+                    f"{self._KELTNER_EMA_PERIOD_FLOOR}"
+                )
+            if keltner_mult is not None and keltner_mult < self._KELTNER_MULT_FLOOR:
+                raise AssertionError(
+                    f"keltner_mult={keltner_mult} below structural floor "
+                    f"{self._KELTNER_MULT_FLOOR}"
                 )
 
         return ""

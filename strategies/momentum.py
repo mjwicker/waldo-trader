@@ -61,26 +61,56 @@ class MomentumStrategy(BaseStrategy):
         self.last_exit_time: Dict[str, datetime] = {}
         self.peak_prices: Dict[str, float] = {}
         self.entry_prices: Dict[str, float] = {}
+        # Cross-sectional momentum (T-TRADER-XSMOM-1, long-only v1): instead of
+        # asking "is this one stock trending" (the naked per-symbol check below,
+        # which an external mass-backtest study found scores near-zero on its
+        # own), rank the whole basket against each other and only allow NEW
+        # entries into the top self.xs_top_n by score. Gates entries only —
+        # never exits (see the entry branch in generate_signals) — so a held
+        # position that later drops out of the top-N can still exit normally.
+        # Default False preserves today's naked single-asset behavior exactly.
+        self.cross_sectional: bool = config.get("cross_sectional", False)
+        self.xs_lookback: int = config.get("xs_lookback", 20)
+        self.xs_top_n: int = config.get("xs_top_n", 5)
 
     def _ema(self, values: List[float], length: int) -> float:
-        """Compute EMA manually."""
+        """Compute EMA manually.
+
+        EWM is recursive over ALL prior history (same as mean_reversion.py's
+        _compute_macd), so trimming here is an approximation, not an exact
+        match — but weight beyond a few multiples of `length` decays to
+        numerically negligible. Without a cap, this recomputes from scratch
+        over the caller's full growing history every bar (Backtester.run()
+        passes an ever-larger slice each bar), which is the same O(n^2)
+        blowup over a full backtest fixed in strategies/mean_reversion.py.
+        """
         if len(values) < length:
             return values[-1] if values else 0.0
-        series = pd.Series(values)
+        lookback = max(length, 500)
+        series = pd.Series(values[-lookback:])
         ema = series.ewm(span=length, adjust=False).mean().iloc[-1]
         return float(ema)
 
     def _sma(self, values: List[float], length: int) -> float:
-        """Compute SMA manually."""
+        """Compute SMA manually.
+
+        A length-window rolling mean's last value only depends on the
+        trailing `length` values — trimming first is exact, not an
+        approximation (same reasoning as mean_reversion.py's _compute_bbands).
+        """
         if len(values) < length:
             return sum(values) / len(values)
-        return float(pd.Series(values).rolling(window=length).mean().iloc[-1])
+        return float(pd.Series(values[-length:]).rolling(window=length).mean().iloc[-1])
 
     def _atr(self, prices: List[float], length: int) -> float:
-        """Compute ATR (simplified: uses daily range % of close as proxy)."""
+        """Compute ATR (simplified: uses daily range % of close as proxy).
+
+        Same fixed-window reasoning as _sma — only the trailing length+1
+        prices can affect a length-window rolling mean of 1-bar diffs.
+        """
         if len(prices) < length + 1:
             return prices[-1] * 0.02 if prices else 1.0
-        series = pd.Series(prices)
+        series = pd.Series(prices[-(length + 1):])
         tr = series.diff().abs()  # Simplified True Range using 1-day price change
         atr = tr.rolling(window=length).mean().iloc[-1]
         return float(atr)
@@ -137,8 +167,68 @@ class MomentumStrategy(BaseStrategy):
             timestamp=bar_time,
         )
 
+    # Cross-sectional scoring weights/gate — same formula and constants as
+    # trend_finder.py's _compute_score (reused as a formula, not by import:
+    # trend_finder works off a DataFrame from the live screener path; this
+    # works off the List[float] prices/volumes shape Backtester.run() passes
+    # per bar). Keeping both in sync manually if the formula ever changes.
+    _XS_W_20D = 0.4
+    _XS_W_5D = 0.4
+    _XS_W_VOL = 0.2
+    _XS_MIN_UPDAYS = 3  # of the last 5 daily closes, per trend_finder's consistency gate
+
+    def _cross_sectional_score(self, prices: List[float], volumes: List[float] | None) -> float | None:
+        """Score one symbol for cross-sectional ranking, or None if disqualified
+        (insufficient history or fails the trend-consistency gate — a choppy
+        name with a single outsized spike shouldn't out-rank a real trend)."""
+        if len(prices) < 21:
+            return None
+        ret_20d = (prices[-1] / prices[-21]) - 1.0
+        ret_5d = (prices[-1] / prices[-6]) - 1.0 if len(prices) >= 6 else 0.0
+
+        last6 = prices[-6:]
+        daily_up = sum(1 for i in range(1, len(last6)) if last6[i] > last6[i - 1])
+        if daily_up < self._XS_MIN_UPDAYS:
+            return None
+
+        vol_ratio = 0.0
+        if volumes and len(volumes) >= 21:
+            avg_20d_vol = sum(volumes[-21:-1]) / 20
+            if avg_20d_vol > 0:
+                vol_ratio = volumes[-1] / avg_20d_vol
+
+        return (ret_20d * self._XS_W_20D) + (ret_5d * self._XS_W_5D) + (vol_ratio * self._XS_W_VOL)
+
+    def _compute_allowed_symbols(self, market_data: Dict) -> set:
+        """Rank every symbol in this bar's market_data and return the top
+        xs_top_n symbol names — the only ones eligible for a NEW entry this
+        bar. Survivorship-bias caveat: the universe passed in already comes
+        from the screener's own current "winners" list (see
+        ResearchLoop._load_market_data), so ranking within it will
+        structurally flatter results relative to ranking a truly
+        unconstrained universe. Not solved here — noted so results get
+        reported with that caveat rather than at face value."""
+        scored = []
+        for symbol, data in market_data.items():
+            prices = data.get("prices")
+            if not prices:
+                continue
+            score = self._cross_sectional_score(prices, data.get("volumes"))
+            if score is not None:
+                scored.append((symbol, score))
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        return {symbol for symbol, _ in scored[: self.xs_top_n]}
+
     def generate_signals(self, market_data: Dict) -> List[TradeSignal]:
         signals = []
+        # Cross-sectional gate computed once per bar (not per symbol) — every
+        # symbol's data is already available in market_data, matching how
+        # MetaStrategy's _split_market_data pre-pass works. No Backtester
+        # changes needed: it already builds this same full-symbol dict and
+        # calls generate_signals() once per bar (see backtest.py:run()).
+        allowed_for_entry = (
+            self._compute_allowed_symbols(market_data) if self.cross_sectional else None
+        )
         for symbol, data in market_data.items():
             try:
                 prices = data.get("prices")
@@ -236,9 +326,15 @@ class MomentumStrategy(BaseStrategy):
                     fast > slow
                     and current_price > recent_low * self.min_momentum
                     and cooldown_elapsed
+                    # Cross-sectional gate (entries only — see generate_signals
+                    # header comment). allowed_for_entry is None when
+                    # cross_sectional=False, so this is a no-op by default.
+                    and (allowed_for_entry is None or symbol in allowed_for_entry)
                 ):
                     # ── Entry ────────────────────────────────────────────────
                     reason = f"MA crossover + momentum (fast={fast:.2f} > slow={slow:.2f})"
+                    if self.cross_sectional:
+                        reason += " [cross-sectional top-N]"
                     if not volume_confirmed:
                         reason += " [volume not confirmed]"
                     self.entry_prices[symbol] = current_price

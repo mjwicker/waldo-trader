@@ -78,6 +78,20 @@ class Finding:
     metrics: Dict[str, Any] = field(default_factory=dict)
 
 
+# Alarm-severity tiering (T-ALARM-1) — mirrors scripts/orchestrator_doctor.py's
+# _alarm_class(), generalizing preflight.py's HARD/SOFT/ignored vocabulary
+# (Gate 4's class is defined by required response, not by log level). Needed
+# here for the same reason: the emit below hardcodes severity="WARN" so gate4
+# doesn't latch on this script's own report, which would otherwise destroy
+# the real level a FAIL finding computed.
+def _alarm_class(level: str) -> str:
+    if level == "FAIL":
+        return "HARD"
+    if level == "WARN":
+        return "SOFT"
+    return "ignored"
+
+
 def _parse_ts(ts: str) -> Optional[datetime]:
     try:
         dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
@@ -463,10 +477,14 @@ def run_health_check(
             try:
                 # Always WARN severity so gate4 does not latch on the doctor's own report.
                 # Exit code (0/1/2) is the arming signal for cron; events are informational.
+                # alarm_class carries the real tier this hardcoding would otherwise
+                # destroy — a consumer deciding whether to interrupt a human should
+                # read alarm_class, not severity, for health_check-emitted events.
                 emit_event(
                     code,
                     job="health_check",
                     severity="WARN",
+                    alarm_class=_alarm_class(f.level),
                     message=f"[{f.level}] {f.message}",
                     metrics={**f.metrics, "level": f.level},
                 )

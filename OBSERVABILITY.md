@@ -73,16 +73,26 @@ with job_context("executor", phase="close") as ctx:
 
 ## Event code catalog
 
-| Family | Codes |
-|--------|--------|
-| Job lifecycle | `JOB_START`, `JOB_END`, `JOB_FAIL`, `HEARTBEAT_OK` |
-| Broker | `BROKER_AUTH_FAIL`, `BROKER_TIMEOUT`, `BROKER_API_ERROR`, `BROKER_ORDER_OK`, `BROKER_ORDER_REJECT` |
-| Executor | `EXEC_NO_CHAMPION`, `EXEC_ZERO_SIGNALS`, `EXEC_ORPHAN`, `EXEC_PRUNE`, `EXEC_PHASE_SUMMARY` |
-| Data | `DATA_STALE`, `DATA_EMPTY_BARS`, `UNIVERSE_SIZE`, `MARKET_DATA_FAIL`, `MARKET_DATA_RETRY`, `MARKET_DATA_STALE_FALLBACK` |
-| Doctor (soft) | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION`, `SOFT_POSITION_DRAWDOWN` |
-| Backtest / research | `BT_RUN_END`, `BT_CRASH`, `BT_DEGENERATE`, `BT_TIMEOUT`, `SWEEP_SUMMARY`, `PROMOTE_OK`, `PROMOTE_SKIP` |
-| Control | `PREFLIGHT_OK`, `PREFLIGHT_FAIL`, `CRON_MISSED`, `SYNC_CONFLICT` |
-| Soft fail | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION` |
+**Alarm class** (T-ALARM-1, added 2026-07-26): generalizes the `HARD | SOFT | ignored`
+vocabulary `preflight.py` already defines for Gate 4 (`_GATE4_HARD_CODES`,
+`_GATE4_ALERT_CODES`) — class is defined by required response, not by log severity. `HARD` =
+full-stop/urgent; `SOFT` = worth recording, not worth interrupting anyone for on its own;
+`ignored` = routine, not an alert regardless of severity. Codes already covered by
+`preflight.py`'s own lists are authoritative (`BROKER_AUTH_FAIL` is the one HARD code today);
+the rest are this doc's judgment call, not a formally enforced mapping — see
+`logging-and-observability.md` §8 for why a single dominant code (`BT_CRASH`, 478 of 541
+WARN events in this spine) shouldn't get a blanket "WARN notifies" rule.
+
+| Family | Codes | Alarm class |
+|--------|--------|--------|
+| Job lifecycle | `JOB_START`, `JOB_END`, `JOB_FAIL`, `HEARTBEAT_OK` | `JOB_FAIL`: HARD (Gate 4) · rest: ignored |
+| Broker | `BROKER_AUTH_FAIL`, `BROKER_TIMEOUT`, `BROKER_API_ERROR`, `BROKER_ORDER_OK`, `BROKER_ORDER_REJECT` | `BROKER_AUTH_FAIL`: HARD (Gate 4) · `TIMEOUT`/`API_ERROR`/`ORDER_REJECT`: SOFT · `ORDER_OK`: ignored |
+| Executor | `EXEC_NO_CHAMPION`, `EXEC_ZERO_SIGNALS`, `EXEC_ORPHAN`, `EXEC_PRUNE`, `EXEC_PHASE_SUMMARY` | `PHASE_SUMMARY`: ignored · rest: SOFT |
+| Data | `DATA_STALE`, `DATA_EMPTY_BARS`, `UNIVERSE_SIZE`, `MARKET_DATA_FAIL`, `MARKET_DATA_RETRY`, `MARKET_DATA_STALE_FALLBACK` | `DATA_STALE`/`DATA_EMPTY_BARS`/`MARKET_DATA_FAIL`: SOFT · `UNIVERSE_SIZE`/`MARKET_DATA_RETRY`/`STALE_FALLBACK`: ignored (retry-in-progress / informational) |
+| Doctor (soft) | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION`, `SOFT_POSITION_DRAWDOWN` | SOFT (`SOFT_HIGH_CRASH_RATE` confirmed via Gate 4's own `_GATE4_ALERT_CODES`; rest follow the same "soft" naming intent) |
+| Backtest / research | `BT_RUN_END`, `BT_CRASH`, `BT_DEGENERATE`, `BT_TIMEOUT`, `SWEEP_SUMMARY`, `PROMOTE_OK`, `PROMOTE_SKIP` | `BT_CRASH`/`BT_DEGENERATE`/`BT_TIMEOUT`: SOFT (expected during exploratory sweeps — do not wire to urgent) · rest: ignored |
+| Control | `PREFLIGHT_OK`, `PREFLIGHT_FAIL`, `CRON_MISSED`, `SYNC_CONFLICT` | `PREFLIGHT_FAIL`: SOFT (Gate 4) · `CRON_MISSED`/`SYNC_CONFLICT`: SOFT · `PREFLIGHT_OK`: ignored |
+| Soft fail | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION` | SOFT (same codes as Doctor row above) |
 
 Unknown codes still write (one-time console warning). Prefer extending this table deliberately.
 

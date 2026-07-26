@@ -9,19 +9,56 @@ with win_rate=0 and profit_factor=inf.
 Marked @pytest.mark.slow: runs under `pytest -m slow` or the full orchestrator
 sweep.
 
-Includes an internal timeout (fail-fast) so a slow run does not hang the
-orchestrator. The proper fix for chronic timeouts is to address root causes
-(variant volume in runs=1, per-bar costs in backtest, etc.) rather than
-deselecting the test.
+Uses @pytest.mark.timeout (not a hand-rolled guard — see 2026-07-25 note
+below) so a slow run fails loud instead of hanging the orchestrator. The
+proper fix for chronic timeouts is to address root causes (variant volume in
+runs=1, per-bar costs in backtest, etc.) rather than deselecting the test.
+
+2026-07-25: root-caused and fixed a real hang, not just a slow test — traced
+live via `py-spy dump` plus a targeted `pytest --timeout-method=thread` rerun.
+Two compounding causes: (1) this test left `ResearchLoop.market_data` empty,
+so `_load_market_data()` fetched the FULL production screener universe (1637
+symbols, confirmed via `ls data/*.csv`) instead of a small sample; (2)
+`.run()`'s iteration count is a fixed 16-step schedule as of `cd9f678`
+(preserve/explore/exploit), so the `runs=1` below no longer limits anything
+for `.run()` (it still does for `run_meta()`/`run_per_candidate()`). 1637
+symbols x 16 iterations x 8 mean_reversion variants x several indicator
+calls/bar, was the dominant driver — not the (also real, also fixed, see
+strategies/mean_reversion.py) O(n^2) per-bar indicator recompute on its own,
+though that compounded it further for any symbol with a long price history.
+Fix: pre-populate `market_data` with a handful of real, already-cached
+symbols (same `download_data()` used in production, same real 5-year CSVs —
+no synthetic prices, no network dependency, no universe-size dependency) so
+this test proves round-trips exist without needing the whole tradable
+universe to do it. Even fixed, a real 8-variant x 16-iteration sweep over 5
+symbols x ~1250 bars each still takes real minutes (observed ~15-20min) —
+bounded and deterministic now instead of open-ended, but still far from
+instant, hence the generous @pytest.mark.timeout below rather than the old
+300s guard.
+
+Separately: the previous guard (`ThreadPoolExecutor` + `future.result(timeout=
+...)`) looked like a real timeout but wasn't one — `future.result(timeout=N)`
+only stops the CALLER from waiting; it can't cancel a running thread, and the
+`with ThreadPoolExecutor(...) as executor:` block's own `__exit__` calls
+`shutdown(wait=True)` regardless, which blocks for real completion no matter
+how long that takes. Confirmed live: this test ran past its own 300s guard
+for 19+ minutes with no effect. `@pytest.mark.timeout(..., method="thread")`
+runs the test body in a daemon thread pytest-timeout manages directly, so a
+timeout actually fails the test rather than silently waiting anyway.
 """
 
 import math
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 import pytest
 
+from prepare import download_data
 from research_loop import ResearchLoop
+
+# A handful of real, already-cached symbols (data/*_5y.csv) — enough history
+# and diversity to exercise real buy/sell round-trips without depending on
+# the full ~1637-symbol production screener universe or a live network call.
+_SAMPLE_TICKERS = ["AAPL", "AES", "AFL", "AGG", "AIZ"]
 
 
 @pytest.fixture
@@ -31,6 +68,7 @@ def isolated_results(tmp_path: Path):
 
 
 @pytest.mark.slow
+@pytest.mark.timeout(1800, method="thread")  # 30min: real bound observed ~15-20min
 def test_real_pipeline_produces_round_trips(isolated_results):
     """
     At least one variant must produce a completed sell trade when run against
@@ -43,21 +81,16 @@ def test_real_pipeline_produces_round_trips(isolated_results):
         champion_threshold=0.0,
         output_dir=isolated_results,
     )
+    # Pre-populate so _load_market_data()'s `if not self.market_data:` guard
+    # skips the full-universe screener fetch entirely — same real cached CSVs
+    # production uses, just a handful of symbols instead of all of them.
+    loop.market_data = download_data(_SAMPLE_TICKERS)
+    assert loop.market_data, (
+        f"download_data({_SAMPLE_TICKERS}) returned nothing — expected cache "
+        "hits from data/*_5y.csv; check the sample tickers still have cache files"
+    )
 
-    # Guard against hangs: the test must complete in bounded time even if
-    # variant count or per-backtest work is high. This is the "fail fast"
-    # option from the original task (instead of blanket deselecting the test).
-    TEST_TIMEOUT_SECONDS = 300  # 5 minutes for the full smoke guard
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(loop.run)
-        try:
-            summary = future.result(timeout=TEST_TIMEOUT_SECONDS)
-        except TimeoutError:
-            pytest.fail(
-                f"test_real_pipeline_produces_round_trips exceeded {TEST_TIMEOUT_SECONDS}s "
-                "(see research_loop.py BACKTEST_TIMEOUT_SECONDS and variant loading). "
-                "This should be investigated as a performance regression rather than skipped."
-            )
+    summary = loop.run()
 
     all_results = summary["all_results"]
     assert all_results, "ResearchLoop produced no results at all"

@@ -40,6 +40,15 @@ class MeanReversionStrategy(BaseStrategy):
         # Multi-timeframe config
         self.multi_timeframe: bool = config.get("multi_timeframe", False)
         self.timeframes: List[str] = config.get("timeframes", ["daily"])
+        # Band type (T-TRADER-KELTNER-1): "bollinger" (default, unchanged behavior)
+        # or "keltner" — a config-driven alternate band, not a separate strategy
+        # family (see _compute_keltner below). Keep Keltner-specific keys out of
+        # Bollinger variant JSONs and vice versa — _mutate_variant() mutates every
+        # numeric in `changes`, so a variant carrying both wastes search dimensions.
+        self.band_type: str = config.get("band_type", "bollinger")
+        self.keltner_ema_period = config.get("keltner_ema_period", 20)
+        self.keltner_atr_period = config.get("keltner_atr_period", 10)
+        self.keltner_mult = config.get("keltner_mult", 2.0)
 
     # ------------------------------------------------------------------
     # Resampling helpers
@@ -95,7 +104,14 @@ class MeanReversionStrategy(BaseStrategy):
         """Compute RSI manually using pure Python/pandas."""
         if len(prices) < period + 1:
             return 50.0  # Neutral
-        series = pd.Series(prices)
+        # A period-window rolling mean's last value only ever depends on the
+        # trailing period+1 prices — trimming before building the Series
+        # makes this call O(period) instead of O(len(prices)). Backtester.run()
+        # passes an ever-growing full-history slice every bar, so without this
+        # the per-bar cost grows with bar index (O(n^2) total over a backtest).
+        # Same math either way: rolling(window=period).mean().iloc[-1] cannot
+        # see anything before the trailing window regardless of input length.
+        series = pd.Series(prices[-(period + 1):])
         deltas = series.diff()
         gains = deltas.clip(lower=0)
         losses = (-deltas).clip(lower=0)
@@ -107,10 +123,23 @@ class MeanReversionStrategy(BaseStrategy):
         return 100.0 - (100.0 / (1.0 + rs))
 
     def _compute_macd(self, prices: List[float], fast: int = 12, slow: int = 26, signal: int = 9):
-        """Compute MACD (macd_line, signal_line, histogram)."""
+        """Compute MACD (macd_line, signal_line, histogram).
+
+        Unlike the fixed-window RSI/BBands above, EWM (exponentially weighted
+        mean) is recursive over ALL prior history, so trimming the input here
+        is an approximation, not an exact match — but the weight of anything
+        older than a few multiples of `slow` decays geometrically to
+        numerically negligible (residual weight after 500 steps at span=26 is
+        ~1e-16, far below float64 precision for real price magnitudes). Without
+        a cap this is the same "growing full-history slice every bar" problem
+        as RSI/BBands, and dominates the per-bar cost once it does (it doesn't
+        stop at a small fixed window like they do), producing the same O(n^2)
+        blowup over a full backtest for any real (non-tiny) price history.
+        """
         if len(prices) < slow + signal:
             return None, None, 0.0
-        series = pd.Series(prices)
+        lookback = max(slow + signal, 500)
+        series = pd.Series(prices[-lookback:])
         ema_fast = series.ewm(span=fast, adjust=False).mean()
         ema_slow = series.ewm(span=slow, adjust=False).mean()
         macd_line = ema_fast - ema_slow
@@ -122,7 +151,9 @@ class MeanReversionStrategy(BaseStrategy):
         """Compute Bollinger Bands (lower, middle, upper)."""
         if len(prices) < length:
             return None, None, None
-        series = pd.Series(prices)
+        # Same reasoning as _compute_rsi above: only the trailing `length`
+        # prices can affect a length-window rolling mean/std's last value.
+        series = pd.Series(prices[-length:])
         sma = series.rolling(window=length).mean()
         rolling_std = series.rolling(window=length).std()
         bb_lower = sma - (std * rolling_std)
@@ -130,14 +161,57 @@ class MeanReversionStrategy(BaseStrategy):
         bb_upper = sma + (std * rolling_std)
         return float(bb_lower.iloc[-1]), float(bb_mid.iloc[-1]), float(bb_upper.iloc[-1])
 
+    def _compute_keltner(
+        self, prices: List[float], ema_period: int = 20, atr_period: int = 10, mult: float = 2.0
+    ):
+        """Compute Keltner Channel (lower, middle, upper).
+
+        Middle = EMA(close, ema_period). Bands = middle +/- mult * ATR(atr_period).
+        ATR here is the same close-to-close proxy used by momentum.py's _atr and
+        backtest.py's Backtester._compute_atr — true High/Low-based True Range
+        would need OHLC fields the backtest pipeline doesn't currently carry
+        through (_convert_yfinance_to_backtest_format keeps Close/Volume only).
+        Not worth plumbing that for v1 when this proxy already matches what the
+        rest of the codebase uses; see the mean-reversion Keltner design note.
+        """
+        needed = max(ema_period, atr_period + 1)
+        if len(prices) < needed:
+            return None, None, None
+        # EMA is recursive (same reasoning as _compute_macd above) — cap the
+        # lookback rather than trim exactly. ATR is a fixed rolling window —
+        # trim exactly, same as _compute_bbands.
+        ema_lookback = max(ema_period, 500)
+        ema_series = pd.Series(prices[-ema_lookback:])
+        middle = float(ema_series.ewm(span=ema_period, adjust=False).mean().iloc[-1])
+
+        atr_series = pd.Series(prices[-(atr_period + 1):])
+        tr = atr_series.diff().abs()
+        atr = float(tr.rolling(window=atr_period).mean().iloc[-1])
+
+        return middle - mult * atr, middle, middle + mult * atr
+
+    def _compute_bands(self, prices: List[float]):
+        """Dispatch to the configured band type (bollinger or keltner).
+
+        Both return the same (lower, middle, upper) shape, so callers don't
+        need to know which band is active — this is the single seam that
+        makes band_type a config knob instead of a second strategy family.
+        """
+        if self.band_type == "keltner":
+            return self._compute_keltner(
+                prices, self.keltner_ema_period, self.keltner_atr_period, self.keltner_mult
+            )
+        return self._compute_bbands(prices, self.bb_length, self.bb_std)
+
     def _oversold_signal(self, prices: List[float]) -> bool:
-        """Return True when RSI is oversold AND price is near the lower Bollinger Band.
+        """Return True when RSI is oversold AND price is near the lower band
+        (Bollinger or Keltner, per self.band_type).
 
         This is the core mean-reversion buy condition factored out so it can be
         evaluated identically for each timeframe in multi-timeframe mode.
         """
         rsi = self._compute_rsi(prices, self.rsi_period)
-        bb_lower, _bb_mid, _bb_upper = self._compute_bbands(prices, self.bb_length, self.bb_std)
+        bb_lower, _bb_mid, _bb_upper = self._compute_bands(prices)
         if bb_lower is None:
             return False
         current_price = prices[-1]
@@ -202,18 +276,26 @@ class MeanReversionStrategy(BaseStrategy):
             else:
                 # Single-timeframe path (original behaviour)
                 rsi = self._compute_rsi(prices, self.rsi_period)
-                bb_lower, _bb_mid, _bb_upper = self._compute_bbands(
-                    prices, self.bb_length, self.bb_std
-                )
+                bb_lower, _bb_mid, _bb_upper = self._compute_bands(prices)
                 if bb_lower is None:
                     continue
                 near_lower_band = current_price <= bb_lower * 1.02
                 oversold_ok = rsi < self.rsi_oversold and near_lower_band
+                # rsi/bb_lower above already ARE the daily-level indicators —
+                # reuse them for the log line below instead of recomputing
+                # identically from scratch (was 2x the indicator calls, same
+                # inputs, every single bar).
+                rsi_log = rsi
+                bb_lower_log = bb_lower
 
-            # Derive daily-level indicators for logging (always computed on daily bars)
-            bb_lower_log, _m, _u = self._compute_bbands(prices, self.bb_length, self.bb_std)
-            rsi_log = self._compute_rsi(prices, self.rsi_period)
+            if self.multi_timeframe:
+                # Daily-level indicators for logging only — genuinely distinct
+                # from the multi-timeframe decision above, which uses resampled
+                # series (not raw daily `prices`), so this pair isn't redundant.
+                bb_lower_log, _m, _u = self._compute_bands(prices)
+                rsi_log = self._compute_rsi(prices, self.rsi_period)
             bb_lower_str = f"{bb_lower_log:.2f}" if bb_lower_log is not None else "n/a"
+            band_label = "Keltner lower" if self.band_type == "keltner" else "BB lower"
 
             # Volume confirmation filter (optional, controlled by volume_confirmation flag)
             volume_ok = True
@@ -239,7 +321,7 @@ class MeanReversionStrategy(BaseStrategy):
                     quantity=0.0,
                     price=current_price,
                     reason=(
-                        f"Oversold (RSI={rsi_log:.1f}, BB lower={bb_lower_str}, "
+                        f"Oversold (RSI={rsi_log:.1f}, {band_label}={bb_lower_str}, "
                         f"MACD hist={macd_hist:.4f}{tf_note})"
                     ),
                     timestamp=bar_time,

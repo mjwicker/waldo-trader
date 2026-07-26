@@ -1,0 +1,16 @@
+{
+  "name": "momentum_v9_cross_sectional",
+  "strategy": "momentum",
+  "changes": {
+    "fast_ma": 50,
+    "slow_ma": 200,
+    "momentum_period": 20,
+    "min_momentum": 1.05,
+    "exit_cooldown_days": 5,
+    "trailing_stop_pct": 5.0,
+    "cross_sectional": true,
+    "xs_lookback": 20,
+    "xs_top_n": 5
+  },
+  "description": "Cross-sectional reformulation: only enters the top 5 symbols by 20d/5d-return + volume-ratio rank each bar, instead of trading every symbol that independently crosses. Naked single-asset momentum scored near-zero in the external mass-backtest research that motivated this variant; the cross-sectional version scored substantially better there. Same universe-sourced-from-screener-winners caveat as other cross-sectional work — ranking within an already-filtered universe will structurally flatter results versus a truly unconstrained universe; not yet independently verified against WaldoTrader's own full history."
+}
