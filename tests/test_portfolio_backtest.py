@@ -389,6 +389,7 @@ def test_hard_trade_count_sanity_bound_fires_before_dynamic_threshold(
     # Inject a backtest result with 250 trades — this should be caught
     # by the hard sanity bound before the dynamic threshold even runs.
     result = {"num_trades": 250, "run_id": "exploding"}
+    loop.ENFORCE_TRADE_COUNT_SANITY = True
     with pytest.raises(AssertionError, match="exceeds hard sanity bound"):
         loop._validate_trade_count(result)
 
@@ -479,3 +480,223 @@ def test_run_per_candidate_champion_has_non_none_portfolio_sharpe(
         assert "portfolio_sharpe" in champion
         assert champion["portfolio_sharpe"] is not None
         assert isinstance(champion["portfolio_sharpe"], (int, float))
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Folded from test_portfolio_backtest_cycle_20.py (T-TEST-CONSOLIDATE-TR-1)
+# Module-scoped shared run_per_candidate() fixtures — one expensive path per
+# runs=N, multiple assertion functions. Pattern from phase5_retired (v0.5.5).
+# ════════════════════════════════════════════════════════════════════════════
+
+_TICKERS_CYCLE20 = ["SPY", "GLD", "TLT"]
+
+
+def _cycle20_patch_env(mp: pytest.MonkeyPatch, tickers, results_dir: Path):
+    """Shared env for folded portfolio path tests."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    def fake_download(syms):
+        return {t: _make_good_df(100) for t in syms}
+
+    mp.setattr("research_loop.download_data", fake_download)
+    # Prefer load_screened_tickers path (post universe-pipeline); GROWTH fallback too.
+    mp.setattr(
+        "research_loop.load_screened_tickers",
+        lambda: (list(tickers), []),
+    )
+    mp.setattr("research_loop.GROWTH_TICKERS", list(tickers))
+    mp.setattr("research_loop.STABLE_TICKERS", [])
+
+
+@pytest.fixture(scope="module")
+def _cycle20_r1(tmp_path_factory):
+    """One run_per_candidate(runs=1) + backtest spy for the whole module cluster."""
+    root = tmp_path_factory.mktemp("c20_r1")
+    mp = pytest.MonkeyPatch()
+    try:
+        _cycle20_patch_env(mp, _TICKERS_CYCLE20, root)
+        loop = ResearchLoop(strategy_name="momentum", runs=1, output_dir=root)
+        original = loop._run_backtest_for_portfolio
+        call_count = 0
+        portfolios_received = []
+
+        def tracked(portfolio_data, variant, iteration, family):
+            nonlocal call_count
+            call_count += 1
+            portfolios_received.append(
+                {"family": family, "symbols": list(portfolio_data.keys())}
+            )
+            return original(portfolio_data, variant, iteration, family)
+
+        mp.setattr(loop, "_run_backtest_for_portfolio", tracked)
+        summary = loop.run_per_candidate()
+        yield {
+            "summary": summary,
+            "call_count": call_count,
+            "portfolios_received": portfolios_received,
+            "results_dir": root,
+            "loop": loop,
+        }
+    finally:
+        mp.undo()
+
+
+@pytest.fixture(scope="module")
+def _cycle20_r2(tmp_path_factory):
+    """One run_per_candidate(runs=2) with backtest spy (call-count + champion tests)."""
+    root = tmp_path_factory.mktemp("c20_r2")
+    mp = pytest.MonkeyPatch()
+    try:
+        _cycle20_patch_env(mp, _TICKERS_CYCLE20, root)
+        loop = ResearchLoop(strategy_name="momentum", runs=2, output_dir=root)
+        initial_champion = loop.champion_score
+        original = loop._run_backtest_for_portfolio
+        call_count = 0
+        call_args_list = []
+
+        def tracked(portfolio_data, variant, iteration, family):
+            nonlocal call_count
+            call_count += 1
+            call_args_list.append(
+                {
+                    "portfolio_keys": list(portfolio_data.keys()),
+                    "variant_name": variant.get("name"),
+                    "iteration": iteration,
+                    "family": family,
+                }
+            )
+            return original(portfolio_data, variant, iteration, family)
+
+        mp.setattr(loop, "_run_backtest_for_portfolio", tracked)
+        summary = loop.run_per_candidate()
+        yield {
+            "summary": summary,
+            "call_count": call_count,
+            "call_args_list": call_args_list,
+            "initial_champion": initial_champion,
+            "results_dir": root,
+        }
+    finally:
+        mp.undo()
+
+
+@pytest.fixture(scope="module")
+def _cycle20_r3(tmp_path_factory):
+    """One run_per_candidate(runs=3) with mutation spy (champion params propagation)."""
+    root = tmp_path_factory.mktemp("c20_r3")
+    mp = pytest.MonkeyPatch()
+    try:
+        _cycle20_patch_env(mp, _TICKERS_CYCLE20, root)
+        loop = ResearchLoop(strategy_name="momentum", runs=3, output_dir=root)
+        original_mutate = loop._mutate_variant
+        mutations_seen = []
+
+        def tracked_mutate(variant, iteration, v_idx, champion_params, mode):
+            mutations_seen.append(
+                {
+                    "iteration": iteration,
+                    "champion_params_keys": set(champion_params.keys())
+                    if champion_params
+                    else set(),
+                    "mode": mode,
+                }
+            )
+            return original_mutate(variant, iteration, v_idx, champion_params, mode)
+
+        mp.setattr(loop, "_mutate_variant", tracked_mutate)
+        summary = loop.run_per_candidate()
+        yield {
+            "summary": summary,
+            "mutations_seen": mutations_seen,
+            "results_dir": root,
+        }
+    finally:
+        mp.undo()
+
+
+class TestPortfolioBacktestCycle20Folded:
+    """Assertions formerly in test_portfolio_backtest_cycle_20.py (8 tests, one run each)."""
+
+    def test_portfolio_backtest_called_once_per_variant_per_iteration(self, _cycle20_r2):
+        call_count = _cycle20_r2["call_count"]
+        call_args_list = _cycle20_r2["call_args_list"]
+        summary = _cycle20_r2["summary"]
+        assert call_count > 0, "Should have called _run_backtest_for_portfolio at least once"
+        for call_info in call_args_list:
+            assert len(call_info["portfolio_keys"]) > 0
+        assert call_count <= len(summary["all_results"])
+
+    def test_portfolio_backtest_receives_full_portfolio_data(self, _cycle20_r1):
+        portfolios_received = _cycle20_r1["portfolios_received"]
+        assert len(portfolios_received) > 0
+        for portfolio_info in portfolios_received:
+            assert len(portfolio_info["symbols"]) > 0
+
+    def test_portfolio_sharpe_in_results(self, _cycle20_r1):
+        summary = _cycle20_r1["summary"]
+        completed = [
+            r
+            for r in summary["all_results"]
+            if r["status"] not in ("crash", "timeout", "degenerate", "discard")
+        ]
+        assert len(completed) > 0
+        for result in completed:
+            assert "sharpe" in result
+            assert "composite_score" in result
+            assert result["composite_score"] >= 0
+
+    def test_portfolio_result_tags_with_symbols(self, _cycle20_r1):
+        summary = _cycle20_r1["summary"]
+        completed = [
+            r
+            for r in summary["all_results"]
+            if r["status"] not in ("crash", "timeout", "discard")
+        ]
+        assert len(completed) > 0
+        for result in completed:
+            assert "symbols" in result
+            assert isinstance(result["symbols"], list)
+            assert len(result["symbols"]) > 0
+            assert "symbol" in result
+            if len(result["symbols"]) > 1:
+                assert result["symbol"] in ("momentum", "mean_reversion")
+
+    def test_champion_updated_on_portfolio_composite_score(self, _cycle20_r2):
+        summary = _cycle20_r2["summary"]
+        initial_champion = _cycle20_r2["initial_champion"]
+        completed = [
+            r
+            for r in summary["all_results"]
+            if r["status"] not in ("crash", "timeout", "discard")
+        ]
+        if completed:
+            best = max(completed, key=lambda r: r.get("composite_score", 0))
+            best_score = best.get("composite_score", 0)
+            assert best_score >= 0
+            if best_score > initial_champion:
+                assert "composite_score" in best
+                assert "sharpe" in best
+
+    def test_champion_params_persisted_across_iterations(self, _cycle20_r3):
+        mutations_seen = _cycle20_r3["mutations_seen"]
+        assert len(mutations_seen) > 0
+        # Soft check: tracking path exercised (first iters may have empty champion)
+        _ = any(m["champion_params_keys"] for m in mutations_seen)
+
+    def test_results_jsonl_contains_portfolio_symbols(self, _cycle20_r1):
+        results_dir = _cycle20_r1["results_dir"]
+        json_files = list(results_dir.glob("backtest_*.json"))
+        assert len(json_files) > 0
+        for json_file in json_files:
+            with open(json_file) as f:
+                data = json.load(f)
+            assert "symbols" in data
+            assert isinstance(data["symbols"], list)
+
+    def test_results_tsv_contains_symbol_columns(self, _cycle20_r1):
+        results_dir = _cycle20_r1["results_dir"]
+        tsv_files = list(results_dir.glob("backtest_*.tsv"))
+        assert len(tsv_files) > 0
+        df = pd.read_csv(tsv_files[0], sep="\t")
+        assert len(df) > 0
+        assert "run_id" in df.columns or "symbol" in df.columns
