@@ -566,7 +566,14 @@ def _run_rotation(args: argparse.Namespace, ctx) -> int:
             severity="INFO",
             message="nothing to rotate",
             corr_id=ctx.corr_id,
-            metrics={"n_prune": 0, "n_buy": 0, "n_orders": 0},
+            metrics={
+                "n_prune": 0,
+                "n_buy": 0,
+                "n_orders": 0,
+                "cash_before": float(settled_cash),
+                "cash_after": float(settled_cash),
+                "dry_run": dry_run,
+            },
         )
         _append_wiki_log(
             dry_run=dry_run,
@@ -657,6 +664,12 @@ def _run_rotation(args: argparse.Namespace, ctx) -> int:
     print(f"\n✓ {len(orders_submitted)} order(s), {len(orders_skipped)} skipped.")
 
     all_syms = [p["symbol"] for p in decision.prune] + [b["symbol"] for b in decision.buys]
+    cash_before = float(settled_cash)
+    # Prefer planner's post-rotation cash; fall back to before if unavailable
+    try:
+        cash_after = float(_cash_after)
+    except (TypeError, ValueError):
+        cash_after = cash_before
     emit_event(
         "EXEC_PHASE_SUMMARY",
         job="weekly_rotation",
@@ -670,7 +683,10 @@ def _run_rotation(args: argparse.Namespace, ctx) -> int:
             "n_prune": len(decision.prune),
             "n_buy": len(decision.buys),
             "n_orders": len(orders_submitted),
+            "n_skipped": len(orders_skipped),
             "symbols": all_syms,
+            "cash_before": cash_before,
+            "cash_after": cash_after,
             "dry_run": dry_run,
         },
     )
@@ -678,6 +694,8 @@ def _run_rotation(args: argparse.Namespace, ctx) -> int:
         "n_prune": len(decision.prune),
         "n_buy": len(decision.buys),
         "n_orders": len(orders_submitted),
+        "cash_before": cash_before,
+        "cash_after": cash_after,
     })
     _append_wiki_log(
         dry_run=dry_run,

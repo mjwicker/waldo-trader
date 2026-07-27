@@ -1,6 +1,6 @@
 # Performance logging baseline (TR-PERF-LOG)
 
-**Status:** Phase 0–1b + **1d cost stress** shipped (research/offline). Daily/weekly live (**1c**) still follows.  
+**Status:** Phase 0–1b + **1c live daily/weekly** + **1d cost stress** shipped.  
 **Guard:** `ResearchLoop.ENFORCE_TRADE_COUNT_SANITY = False` (2026-07-22) — high multi-name trade counts are observed, not hard-crashed. Do **not** re-arm a flat 200-trade abort without per-cause metrics.
 
 ## Why this exists
@@ -74,9 +74,15 @@ In addition to sharpe / DD / win_rate / profit_factor / total_return / num_trade
 - `n_buys`, `n_sells`, `n_partial_sells`
 - `median_hold_days`, `pct_holds_lt_2d`, `trades_per_year`
 
-## Live / weekly (Phase 1c — planned)
+## Live / weekly (Phase 1c — shipped)
 
-Extend existing `EXEC_PHASE_SUMMARY` on open/mid/close; add `is_partial` on live sells; weekly rotation summary (`n_prune`, `n_buy`, cash before/after). No second telemetry schema.
+Same `EXEC_PHASE_SUMMARY` event (no second schema):
+
+| Surface | Metrics added |
+|---------|----------------|
+| `live_executor.py` (every phase, including zero signals) | `n_buy`/`n_sell` signals, `n_orders`, `n_skipped`, `skip_reasons`, `settled_cash`, `deployable_cash`, `cash_before`/`cash_after`, `dry_run` |
+| `trading/live_record.py` | `is_partial` when sell qty &lt; held; `phase` + `order_id` on notes + lifecycle audit |
+| `portfolio/weekly_rotation.py` | `n_prune`, `n_buy`, `n_orders`, `cash_before`/`cash_after` |
 
 ## Investigation playbook
 

@@ -41,6 +41,23 @@ def _infer_regime(reason: str = "", strategy: str = "") -> str:
     return "unknown"
 
 
+def resolve_is_partial(
+    side: str,
+    qty: float,
+    held_qty: Optional[float] = None,
+    is_partial: Optional[bool] = None,
+) -> Optional[bool]:
+    """True when a sell leaves residual held qty; None for buys / unknown held."""
+    if is_partial is not None:
+        return bool(is_partial)
+    if str(side).lower() != "sell" or held_qty is None:
+        return None
+    try:
+        return float(qty) < float(held_qty) - 1e-12
+    except (TypeError, ValueError):
+        return None
+
+
 def record_live_order(
     *,
     side: str,
@@ -53,16 +70,43 @@ def record_live_order(
     job: str = "executor",
     dry_run: bool = False,
     trade_csv: Optional[Path] = None,
+    held_qty: Optional[float] = None,
+    phase: Optional[str] = None,
+    is_partial: Optional[bool] = None,
 ) -> Optional[str]:
     """Write trade_log row + lifecycle audit for a submitted order.
 
     Returns trade_id if trade_log wrote, else None. Never raises.
+
+    TR-PERF-LOG-1c: optional ``held_qty`` / ``is_partial`` (sell qty < held),
+    and ``phase`` / ``order_id`` on the lifecycle payload for live forensics.
     """
     if dry_run:
         return None
 
     side_l = side.lower()
     trade_id: Optional[str] = None
+    partial = resolve_is_partial(side_l, qty, held_qty, is_partial)
+    qty_remaining: Optional[float] = None
+    if partial is True and held_qty is not None:
+        try:
+            qty_remaining = max(0.0, float(held_qty) - float(qty))
+        except (TypeError, ValueError):
+            qty_remaining = None
+
+    def _note_bits() -> str:
+        bits = []
+        if order_id:
+            bits.append(f"order_id={order_id}")
+        if phase:
+            bits.append(f"phase={phase}")
+        if partial is True:
+            bits.append("is_partial=1")
+            if qty_remaining is not None:
+                bits.append(f"qty_remaining={qty_remaining:.6g}")
+        elif partial is False and side_l == "sell":
+            bits.append("is_partial=0")
+        return " ".join(bits)
 
     try:
         hold = _infer_hold_type(side_l, reason, job)
@@ -74,6 +118,7 @@ def record_live_order(
 
         csv_path = trade_csv or _DEFAULT_TRADE_CSV
         log = TradeLog(str(csv_path))
+        note = _note_bits()
 
         if side_l == "buy":
             entry = TradeEntry(
@@ -87,8 +132,8 @@ def record_live_order(
                 expected_maturity=maturity,
                 maturity_reason="time-based",
             )
-            if order_id:
-                entry.adjustment_notes = f"order_id={order_id}"
+            if note:
+                entry.adjustment_notes = note
             log.add(entry)
             trade_id = entry.trade_id
         else:
@@ -97,8 +142,9 @@ def record_live_order(
             if active:
                 t = active[-1]
                 t.close_trade(float(price))
-                if order_id:
-                    t.adjustment_notes = (t.adjustment_notes + f" close_order={order_id}").strip()
+                extra = f" close {note}".strip() if note else ""
+                if extra:
+                    t.adjustment_notes = (t.adjustment_notes + extra).strip()
                 log.update(
                     t.trade_id,
                     exit_price=t.exit_price,
@@ -120,7 +166,7 @@ def record_live_order(
                     market_regime=_infer_regime(reason, strategy),
                     hold_duration_type=hold,
                     maturity_reason="exit-without-open-log",
-                    adjustment_notes=f"order_id={order_id}" if order_id else "",
+                    adjustment_notes=note,
                 )
                 log.add(entry)
                 trade_id = entry.trade_id
@@ -142,21 +188,29 @@ def record_live_order(
     try:
         from security.lifecycle import try_append_lifecycle
         action = "TRADE_OPENED" if side_l == "buy" else "TRADE_CLOSED"
-        try_append_lifecycle(
-            action,
-            {
-                "symbol": symbol,
-                "qty": float(qty),
-                "price": float(price),
-                "side": side_l,
-                "order_id": order_id,
-                "strategy": strategy,
-                "reason": (reason or "")[:200],
-                "trade_id": trade_id,
-                "job": job,
-            },
-            job=job,
-        )
+        payload: Dict[str, Any] = {
+            "symbol": symbol,
+            "qty": float(qty),
+            "price": float(price),
+            "side": side_l,
+            "order_id": order_id,
+            "strategy": strategy,
+            "reason": (reason or "")[:200],
+            "trade_id": trade_id,
+            "job": job,
+        }
+        if phase:
+            payload["phase"] = phase
+        if partial is not None:
+            payload["is_partial"] = partial
+        if qty_remaining is not None:
+            payload["qty_remaining"] = qty_remaining
+        if held_qty is not None:
+            try:
+                payload["held_qty"] = float(held_qty)
+            except (TypeError, ValueError):
+                pass
+        try_append_lifecycle(action, payload, job=job)
     except Exception:
         pass
 

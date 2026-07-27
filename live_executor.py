@@ -864,6 +864,21 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         print(f"  {sig.action.upper():4s}  {sig.symbol:6s}  @{sig.price:.2f}  — {sig.reason}")
     print()
 
+    # Portfolio equity for cash-floor deployable (zero-signal path needs this too).
+    pm = PortfolioManager()
+    portfolio_value = float(settled_cash)
+    if not args.dry_run and client is not None:
+        try:
+            _acct = client.get_account()
+            if "error" not in _acct:
+                portfolio_value = float(
+                    _acct.get("portfolio_value") or _acct.get("equity") or settled_cash
+                )
+        except Exception:
+            pass
+    cash_before = float(settled_cash)
+    deployable_start = float(pm.deployable_cash(cash_before, portfolio_value))
+
     if not signals:
         print("No signals today. Nothing to submit.")
         emit_event(
@@ -876,6 +891,20 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
             corr_id=ctx.corr_id,
             metrics={"n_buy": 0, "n_sell": 0, "n_orders": 0},
         )
+        zero_metrics = {
+            "n_buy": 0,
+            "n_sell": 0,
+            "n_buy_signals": 0,
+            "n_sell_signals": 0,
+            "n_orders": 0,
+            "n_skipped": 0,
+            "skip_reasons": {},
+            "settled_cash": cash_before,
+            "deployable_cash": deployable_start,
+            "cash_before": cash_before,
+            "cash_after": cash_before,
+            "dry_run": args.dry_run,
+        }
         emit_event(
             "EXEC_PHASE_SUMMARY",
             job="executor",
@@ -884,7 +913,7 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
             phase=args.phase,
             champion=strategy_name,
             corr_id=ctx.corr_id,
-            metrics={"n_buy": 0, "n_sell": 0, "n_orders": 0, "dry_run": args.dry_run},
+            metrics=zero_metrics,
         )
         ctx.metrics.update({"n_buy": 0, "n_sell": 0, "n_orders": 0})
         _append_log(strategy_name, params, signals, settled_cash, dry_run=args.dry_run, phase=args.phase)
@@ -892,28 +921,15 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         return 0
 
     # ── 7. Size and submit orders (sells first; multi-buy cash-floor) ─────
-    pm = PortfolioManager()
     orders_submitted = []
     orders_skipped   = []
-
-    portfolio_value = float(settled_cash)
-    if not args.dry_run and client is not None:
-        try:
-            _acct = client.get_account()
-            if "error" not in _acct:
-                portfolio_value = float(
-                    _acct.get("portfolio_value") or _acct.get("equity") or settled_cash
-                )
-        except Exception:
-            pass
 
     working_cash = float(settled_cash)
     should_submit = not args.dry_run and (market_open or args.force)
 
-    def _submit(sig, qty: float) -> bool:
+    def _submit(sig, qty: float, held_at_submit: float | None = None) -> bool:
         """Submit or dry-run one order. Returns True if counted as filled/accepted."""
         nonlocal working_cash
-        notional = float(qty) * float(sig.price or 0)
         print(
             f"  {'[DRY RUN] ' if args.dry_run else ''}"
             f"{'BUY' if sig.action == 'buy' else 'SELL'} "
@@ -921,7 +937,13 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         )
         if args.dry_run:
             orders_submitted.append(
-                {"symbol": sig.symbol, "side": sig.action, "qty": qty, "status": "dry_run"}
+                {
+                    "symbol": sig.symbol,
+                    "side": sig.action,
+                    "qty": qty,
+                    "status": "dry_run",
+                    "held_qty": held_at_submit,
+                }
             )
             return True
         if not should_submit:
@@ -949,6 +971,8 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
                 order_id=str(result.get("order_id", "")),
                 job="executor",
                 dry_run=False,
+                held_qty=held_at_submit,
+                phase=args.phase,
             )
         except Exception as rec_exc:
             print(f"    [WARN] live_record failed (non-fatal): {rec_exc}")
@@ -962,7 +986,7 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
             orders_skipped.append((sig.symbol, "no position to sell"))
             continue
         notional = float(qty) * float(sig.price or 0)
-        if _submit(sig, qty):
+        if _submit(sig, qty, held_at_submit=float(held)):
             working_cash += notional
             current_positions[sig.symbol] = max(
                 0.0, float(held) - float(qty)
@@ -1003,7 +1027,7 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
                 orders_skipped.append((sig.symbol, "qty too small / cash floor"))
                 continue
             notional = float(qty) * float(sig.price or 0)
-            if _submit(sig, qty):
+            if _submit(sig, qty, held_at_submit=None):
                 working_cash = max(0.0, working_cash - notional)
 
     if orders_skipped:
@@ -1013,6 +1037,25 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
 
     n_buy = sum(1 for s in signals if s.action == "buy")
     n_sell = sum(1 for s in signals if s.action == "sell")
+    skip_reasons: dict[str, int] = {}
+    for item in orders_skipped:
+        reason = str(item[1]) if isinstance(item, tuple) and len(item) >= 2 else str(item)
+        key = reason[:80]
+        skip_reasons[key] = skip_reasons.get(key, 0) + 1
+    phase_metrics = {
+        "n_buy": n_buy,
+        "n_sell": n_sell,
+        "n_buy_signals": n_buy,
+        "n_sell_signals": n_sell,
+        "n_orders": len(orders_submitted),
+        "n_skipped": len(orders_skipped),
+        "skip_reasons": skip_reasons,
+        "settled_cash": cash_before,
+        "deployable_cash": float(deployable),
+        "cash_before": cash_before,
+        "cash_after": float(working_cash),
+        "dry_run": args.dry_run,
+    }
     emit_event(
         "EXEC_PHASE_SUMMARY",
         job="executor",
@@ -1024,18 +1067,14 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         phase=args.phase,
         champion=strategy_name,
         corr_id=ctx.corr_id,
-        metrics={
-            "n_buy": n_buy,
-            "n_sell": n_sell,
-            "n_orders": len(orders_submitted),
-            "n_skipped": len(orders_skipped),
-            "dry_run": args.dry_run,
-        },
+        metrics=phase_metrics,
     )
     ctx.metrics.update({
         "n_buy": n_buy,
         "n_sell": n_sell,
         "n_orders": len(orders_submitted),
+        "n_skipped": len(orders_skipped),
+        "deployable_cash": float(deployable),
     })
 
     # ── 8. Log to project activity log (logs/activity.md) ────────────────
