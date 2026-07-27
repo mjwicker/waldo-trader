@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import pytest
 
 from backtest import (
     Backtester,
-    Trade,
     classify_exit_kind,
     infer_strategy_family,
 )
-from research.trade_profile import compute_trade_profile
+from research.trade_profile import (
+    compare_cost_stress,
+    compute_trade_profile,
+    cost_stress,
+)
 from research_loop import ResearchLoop
 from strategies.base import BaseStrategy, TradeSignal
 
@@ -256,6 +258,191 @@ class TestComputeTradeProfile:
         p = compute_trade_profile(trades)
         assert p["n_partial_sells"] == 0
         assert p["median_hold_days"] == pytest.approx(7.0)
+
+
+class TestCostStress:
+    """TR-PERF-LOG-1d — offline commission/slippage re-score (no live path)."""
+
+    def _round_trip(self):
+        base = datetime(2024, 1, 1)
+        return [
+            {
+                "symbol": "AAA",
+                "action": "buy",
+                "quantity": 10,
+                "price": 100.0,
+                "timestamp": base.isoformat(),
+                "pnl": 0,
+                "reason": "in",
+            },
+            {
+                "symbol": "AAA",
+                "action": "sell",
+                "quantity": 10,
+                "price": 110.0,
+                "timestamp": (base + timedelta(days=5)).isoformat(),
+                "pnl": 100.0,  # 10 * $10
+                "reason": "out",
+            },
+        ]
+
+    def test_zero_bps_net_equals_gross(self):
+        trades = self._round_trip()
+        c = cost_stress(trades, commission_bps=0, slippage_bps=0, initial_capital=10_000)
+        assert c["gross_realized_pnl"] == pytest.approx(100.0)
+        assert c["net_realized_pnl"] == pytest.approx(100.0)
+        assert c["total_friction"] == pytest.approx(0.0)
+        assert c["gross_return"] == pytest.approx(0.01)
+        assert c["net_return"] == pytest.approx(0.01)
+        assert c["return_drag"] == pytest.approx(0.0)
+
+    def test_friction_on_both_sides(self):
+        # 10 bps commission, 0 slip: buy notional 1000 → $1; sell 1100 → $1.10
+        trades = self._round_trip()
+        c = cost_stress(trades, commission_bps=10, slippage_bps=0, initial_capital=10_000)
+        assert c["total_notional"] == pytest.approx(2100.0)
+        assert c["total_friction"] == pytest.approx(2.1)
+        assert c["net_realized_pnl"] == pytest.approx(97.9)
+        assert c["return_drag"] == pytest.approx(2.1 / 10_000)
+
+    def test_combined_bps(self):
+        trades = self._round_trip()
+        c = cost_stress(trades, commission_bps=5, slippage_bps=5)
+        # 10 bps total on 2100 notional
+        assert c["combined_bps"] == pytest.approx(10.0)
+        assert c["total_friction"] == pytest.approx(2.1)
+
+    def test_empty_trades(self):
+        c = cost_stress([], commission_bps=10, slippage_bps=5, initial_capital=1000)
+        assert c["n_fills"] == 0
+        assert c["gross_realized_pnl"] == 0
+        assert c["net_realized_pnl"] == 0
+        assert c["friction_per_trade"] is None
+
+    def test_compare_prefers_lower_trade_when_churn_loses(self):
+        # High-trade: large gross but more friction (simulated via net already in rows)
+        runs = [
+            {
+                "path": "champ_high.json",
+                "n_trades": 200,
+                "gross_realized_pnl": 500,
+                "net_realized_pnl": 50,  # costs ate most of it
+            },
+            {
+                "path": "low_trade.json",
+                "n_trades": 40,
+                "gross_realized_pnl": 200,
+                "net_realized_pnl": 180,
+            },
+        ]
+        cmp = compare_cost_stress(runs)
+        assert cmp["winner_path"] == "low_trade.json"
+        assert cmp["highest_trade_path"] == "champ_high.json"
+        assert cmp["cost_prefers_lower_trade"] is True
+        assert cmp["ranking"][0]["path"] == "low_trade.json"
+
+    def test_compare_high_trade_still_wins(self):
+        runs = [
+            {
+                "path": "a.json",
+                "n_trades": 100,
+                "net_realized_pnl": 300,
+            },
+            {
+                "path": "b.json",
+                "n_trades": 20,
+                "net_realized_pnl": 100,
+            },
+        ]
+        cmp = compare_cost_stress(runs)
+        assert cmp["cost_prefers_lower_trade"] is False
+        assert cmp["winner_path"] == "a.json"
+
+
+class TestAuditCostStressCli:
+    def test_cli_cost_and_compare(self, tmp_path):
+        from scripts.audit_trade_profile import main as audit_main
+
+        base = datetime(2024, 3, 1)
+        high = {
+            "capital": 10_000,
+            "total_return": 0.5,
+            "run_id": "high",
+            "trades": [
+                {
+                    "symbol": "H",
+                    "action": "buy",
+                    "quantity": 100,
+                    "price": 10,
+                    "timestamp": base.isoformat(),
+                    "pnl": 0,
+                },
+                {
+                    "symbol": "H",
+                    "action": "sell",
+                    "quantity": 100,
+                    "price": 11,
+                    "timestamp": (base + timedelta(days=1)).isoformat(),
+                    "pnl": 100,
+                },
+                {
+                    "symbol": "H",
+                    "action": "buy",
+                    "quantity": 100,
+                    "price": 11,
+                    "timestamp": (base + timedelta(days=2)).isoformat(),
+                    "pnl": 0,
+                },
+                {
+                    "symbol": "H",
+                    "action": "sell",
+                    "quantity": 100,
+                    "price": 12,
+                    "timestamp": (base + timedelta(days=3)).isoformat(),
+                    "pnl": 100,
+                },
+            ],
+        }
+        low = {
+            "capital": 10_000,
+            "total_return": 0.15,
+            "run_id": "low",
+            "trades": [
+                {
+                    "symbol": "L",
+                    "action": "buy",
+                    "quantity": 50,
+                    "price": 10,
+                    "timestamp": base.isoformat(),
+                    "pnl": 0,
+                },
+                {
+                    "symbol": "L",
+                    "action": "sell",
+                    "quantity": 50,
+                    "price": 13,
+                    "timestamp": (base + timedelta(days=30)).isoformat(),
+                    "pnl": 150,
+                },
+            ],
+        }
+        p_high = tmp_path / "high.json"
+        p_low = tmp_path / "low.json"
+        p_high.write_text(json.dumps(high))
+        p_low.write_text(json.dumps(low))
+
+        rc = audit_main(
+            [
+                str(p_high),
+                str(p_low),
+                "--commission-bps",
+                "50",
+                "--slippage-bps",
+                "50",
+                "--compare",
+            ]
+        )
+        assert rc == 0
 
 
 class TestIndexRowTradeProfile:

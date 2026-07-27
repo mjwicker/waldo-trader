@@ -1,6 +1,6 @@
 # Performance logging baseline (TR-PERF-LOG)
 
-**Status:** Phase 0–1b shipped (research path). Daily/weekly live (1c) and cost stress (1d) follow.  
+**Status:** Phase 0–1b + **1d cost stress** shipped (research/offline). Daily/weekly live (**1c**) still follows.  
 **Guard:** `ResearchLoop.ENFORCE_TRADE_COUNT_SANITY = False` (2026-07-22) — high multi-name trade counts are observed, not hard-crashed. Do **not** re-arm a flat 200-trade abort without per-cause metrics.
 
 ## Why this exists
@@ -44,6 +44,28 @@ Offline re-audit (legacy JSON OK — FIFO hold inference):
 python scripts/audit_trade_profile.py results/backtest_20260722_portfolio_meta_*.json
 ```
 
+## Cost stress (1d — offline only)
+
+Re-score keep JSON `trades[]` with per-fill commission + slippage (bps). Does **not** change live trading or the backtest engine — forensic only.
+
+```bash
+# Single keep file
+python scripts/audit_trade_profile.py results/backtest_CHAMP.json \
+  --commission-bps 10 --slippage-bps 5
+
+# Champion vs lower-trade keep: rank by net PnL; flags cost_prefers_lower_trade
+python scripts/audit_trade_profile.py champ.json low_trade.json \
+  --commission-bps 10 --slippage-bps 5 --compare
+```
+
+Each fill side pays `notional * (commission_bps + slippage_bps) / 1e4`. Net PnL = sum(trade.pnl) − total friction. When JSON (or `--capital`) provides starting equity, also reports `gross_return` / `net_return` / `return_drag`.
+
+| Helper | Role |
+|--------|------|
+| `research.trade_profile.cost_stress` | pure re-score |
+| `research.trade_profile.compare_cost_stress` | multi-run rank + churn inversion flag |
+| `scripts/audit_trade_profile.py --commission-bps …` | CLI |
+
 ## Index row fields (1b)
 
 In addition to sharpe / DD / win_rate / profit_factor / total_return / num_trades / status:
@@ -73,8 +95,8 @@ Re-enable `ENFORCE_TRADE_COUNT_SANITY` only with **per-symbol annual** and/or **
 | File | Role |
 |------|------|
 | `backtest.py` | `Trade` enrichment + `classify_exit_kind` / `infer_strategy_family` |
-| `research/trade_profile.py` | `compute_trade_profile` |
+| `research/trade_profile.py` | `compute_trade_profile`, `cost_stress`, `compare_cost_stress` |
 | `research_loop.py` | attach profile, index columns, HIGH_TRADE_COUNT detail |
-| `scripts/audit_trade_profile.py` | offline audit CLI |
+| `scripts/audit_trade_profile.py` | offline audit CLI (+ 1d cost stress flags) |
 | `live_executor.py` | `EXEC_PHASE_SUMMARY` (extend in 1c) |
 | `OBSERVABILITY.md` | events / activity / heartbeats plant |

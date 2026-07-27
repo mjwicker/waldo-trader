@@ -162,3 +162,181 @@ def compute_trade_profile(
         "span_years": _round_opt(span_years, 3),
         "n_hold_samples": len(hold_days),
     }
+
+
+def _trade_notional(t: Dict[str, Any]) -> float:
+    try:
+        qty = abs(float(t.get("quantity") or 0))
+        price = abs(float(t.get("price") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+    return qty * price
+
+
+def _trade_pnl(t: Dict[str, Any]) -> float:
+    try:
+        return float(t.get("pnl") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def cost_stress(
+    trades: Optional[Sequence[Dict[str, Any]]],
+    *,
+    commission_bps: float = 0.0,
+    slippage_bps: float = 0.0,
+    initial_capital: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Offline cost stress: apply commission + slippage bps to every fill.
+
+    No live / backtest path change — re-scores keep JSON ``trades[]`` only.
+
+    Each side (buy and sell) pays ``notional * (commission_bps + slippage_bps) / 1e4``.
+    Gross realized PnL is ``sum(trade.pnl)`` (sells usually carry the realized PnL;
+    buys are typically 0). Net = gross − total friction.
+
+    When ``initial_capital`` is set (>0), also report gross/net return as fractions
+    of capital (same unit as keep JSON ``total_return`` when capital is the
+    backtest starting equity).
+    """
+    trades_list: List[Dict[str, Any]] = list(trades or [])
+    bps = float(commission_bps or 0.0) + float(slippage_bps or 0.0)
+    rate = bps / 10_000.0
+
+    n_fills = 0
+    total_notional = 0.0
+    total_friction = 0.0
+    gross_pnl = 0.0
+    for t in trades_list:
+        notional = _trade_notional(t)
+        if notional > 0:
+            n_fills += 1
+            total_notional += notional
+            total_friction += notional * rate
+        gross_pnl += _trade_pnl(t)
+
+    net_pnl = gross_pnl - total_friction
+    profile = compute_trade_profile(trades_list)
+    n_trades = len(trades_list)
+
+    out: Dict[str, Any] = {
+        "commission_bps": float(commission_bps or 0.0),
+        "slippage_bps": float(slippage_bps or 0.0),
+        "combined_bps": bps,
+        "n_fills": n_fills,
+        "n_trades": n_trades,
+        "total_notional": round(total_notional, 4),
+        "total_friction": round(total_friction, 4),
+        "gross_realized_pnl": round(gross_pnl, 4),
+        "net_realized_pnl": round(net_pnl, 4),
+        "friction_per_trade": (
+            round(total_friction / n_trades, 4) if n_trades else None
+        ),
+        "n_buys": profile["n_buys"],
+        "n_sells": profile["n_sells"],
+        "n_partial_sells": profile["n_partial_sells"],
+        "trades_per_year": profile["trades_per_year"],
+    }
+
+    if initial_capital is not None:
+        try:
+            cap = float(initial_capital)
+        except (TypeError, ValueError):
+            cap = 0.0
+        if cap > 0:
+            out["initial_capital"] = cap
+            out["gross_return"] = round(gross_pnl / cap, 6)
+            out["net_return"] = round(net_pnl / cap, 6)
+            out["return_drag"] = round((gross_pnl - net_pnl) / cap, 6)
+        else:
+            out["initial_capital"] = None
+            out["gross_return"] = None
+            out["net_return"] = None
+            out["return_drag"] = None
+    else:
+        out["initial_capital"] = None
+        out["gross_return"] = None
+        out["net_return"] = None
+        out["return_drag"] = None
+
+    return out
+
+
+def compare_cost_stress(
+    runs: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Rank cost-stress rows and flag champion-vs-lower-trade inversion.
+
+    Each item in ``runs`` must include at least:
+      path, n_trades (or n_fills), net_realized_pnl
+    Optional: label, gross_realized_pnl, net_return, trades_per_year.
+
+    Returns ranking by net_realized_pnl (desc) plus whether the highest-trade
+    run loses to a lower-trade run after costs (classic zero-cost overfitting).
+    """
+    if not runs:
+        return {
+            "ranking": [],
+            "winner_path": None,
+            "highest_trade_path": None,
+            "cost_prefers_lower_trade": False,
+            "note": "no runs",
+        }
+
+    def _net(r: Dict[str, Any]) -> float:
+        try:
+            return float(r.get("net_realized_pnl") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _n(r: Dict[str, Any]) -> int:
+        for k in ("n_trades", "num_trades", "n_fills"):
+            if r.get(k) is not None:
+                try:
+                    return int(r[k])
+                except (TypeError, ValueError):
+                    pass
+        return 0
+
+    ranked = sorted(runs, key=_net, reverse=True)
+    ranking = []
+    for i, r in enumerate(ranked, 1):
+        ranking.append(
+            {
+                "rank": i,
+                "path": r.get("path"),
+                "label": r.get("label"),
+                "n_trades": _n(r),
+                "gross_realized_pnl": r.get("gross_realized_pnl"),
+                "net_realized_pnl": r.get("net_realized_pnl"),
+                "net_return": r.get("net_return"),
+                "trades_per_year": r.get("trades_per_year"),
+            }
+        )
+
+    by_trades = sorted(runs, key=_n, reverse=True)
+    high_trade = by_trades[0]
+    winner = ranked[0]
+    high_path = high_trade.get("path")
+    win_path = winner.get("path")
+    prefers_lower = (
+        high_path is not None
+        and win_path is not None
+        and high_path != win_path
+        and _n(winner) < _n(high_trade)
+    )
+
+    note = (
+        "After costs, a lower-trade run beats the highest-trade run — "
+        "zero-cost champion may be overfit to churn."
+        if prefers_lower
+        else "Highest-trade run remains best after costs (or only one run)."
+    )
+
+    return {
+        "ranking": ranking,
+        "winner_path": win_path,
+        "highest_trade_path": high_path,
+        "cost_prefers_lower_trade": prefers_lower,
+        "note": note,
+    }
