@@ -110,11 +110,9 @@ def test_load_champion_score(temp_results):
     assert loop2.champion_score == 1.0
 
 
-@pytest.mark.slow
 def test_research_loop_short_iteration_real_path(temp_results, monkeypatch, tiny_tickers):
     """
     Full single short iteration end-to-end using actual _run_real_backtest path.
-    This is the slow-marked test per plan.
     """
     loop = ResearchLoop(strategy_name="mean_reversion", runs=1, output_dir=temp_results)
 
@@ -127,7 +125,15 @@ def test_research_loop_short_iteration_real_path(temp_results, monkeypatch, tiny
 
     summary = loop.run()
 
-    assert summary["total_runs"] == 1
+    # total_runs is fixed by the preserve/explore/exploit schedule (cd9f678),
+    # independent of the runs= constructor arg above (which .run() no longer
+    # reads) — was hardcoded to `== 1` here, which has been silently failing
+    # since cd9f678 landed the fixed schedule, hidden from the fast tier only
+    # because this test carried @pytest.mark.slow (a topical label — "invokes
+    # research_loop" — not a cost label; it was cheap even before Thread C).
+    expected = loop._PRESERVE_RUNS + loop._EXPLORE_RUNS + loop._EXPLOIT_RUNS
+    assert summary["total_runs"] == expected, \
+        f"Expected total_runs={expected} (fixed schedule), got {summary['total_runs']}"
     assert len(summary["all_results"]) >= 1
     assert any(f.name.endswith(".tsv") for f in temp_results.iterdir())
     res = summary["all_results"][0]

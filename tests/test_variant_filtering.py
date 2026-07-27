@@ -276,7 +276,6 @@ def _make_good_df(n=40, start_price=100.0):
     return df
 
 
-@pytest.mark.slow
 def test_momentum_runs_diverse_variants_not_frozen(temp_results, monkeypatch):
     """Regression test: Momentum runs test diverse variant parameters, not frozen at defaults.
 

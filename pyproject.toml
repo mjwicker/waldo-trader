@@ -1,7 +1,15 @@
 [tool.pytest.ini_options]
 pythonpath = "."
 markers = [
-    "slow: integration tests that invoke research_loop or long backtests",
+    # Cost label, not a topic label — mark a test slow because of what it
+    # costs (multiple seconds of real wall time, e.g. an unbounded real
+    # backtest sweep), never because of what it merely touches. The old
+    # topical definition ("invokes research_loop or long backtests") hid a
+    # real, silently-failing assertion in the fast tier for a full day
+    # (test_research_loop_short_iteration_real_path, ~0.1s, mismarked) while
+    # letting the 24 most expensive tests in the suite go unmarked entirely.
+    "slow: takes multiple seconds+ of real wall time to run (unbounded real backtest sweep, full-universe data load, etc.) — cost-based, not topic-based",
+    "full_schedule: opt out of the autouse schedule-shrink fixture (tests/conftest.py::_shrink_sweep_schedule) when a test genuinely needs the real preserve/explore/exploit iteration counts, not the shrunk 1/1/1 default",
 ]
 
 [dependency-groups]

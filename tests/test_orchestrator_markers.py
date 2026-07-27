@@ -47,14 +47,25 @@ class TestSlowMarkerSelectsTests:
         output = _run_pytest_collect(["-m", "slow"])
         assert "test_real_pipeline_produces_round_trips" in output
 
-    def test_slow_selects_all_five_marked_tests(self):
-        """All five currently marked slow tests are selected."""
+    def test_slow_selects_the_one_marked_test(self):
+        """Only the genuinely-unbounded test is marked slow.
+
+        2026-07-26 test-suite-optimization pass (T-TRADER test cost audit):
+        `slow` was a topical label ("invokes research_loop or long
+        backtests"), not a cost label — 4 of the 5 tests previously marked
+        here (test_backtester_slow_full_metrics,
+        test_aggressive_params_respects_trade_count_threshold,
+        test_research_loop_short_iteration_real_path,
+        test_momentum_runs_diverse_variants_not_frozen) turned out to run in
+        well under a second once measured, and one of them
+        (test_research_loop_short_iteration_real_path) had a silently broken
+        assertion the whole time because being marked slow hid it from the
+        fast tier. Unmarked all four; only test_real_pipeline_produces_round
+        _trips remains genuinely slow (real ~15-20min sweep over the full
+        cached universe, by design — see its own module docstring).
+        """
         output = _run_pytest_collect(["-m", "slow"])
-        assert "test_backtester_slow_full_metrics" in output
         assert "test_integration_pipeline.py::test_real_pipeline_produces_round_trips" in output
-        assert "test_mean_reversion_pdt_sweep.py::test_aggressive_params_respects_trade_count_threshold" in output
-        assert "test_research_loop.py::test_research_loop_short_iteration_real_path" in output
-        assert "test_variant_filtering.py::test_momentum_runs_diverse_variants_not_frozen" in output
         # When using -m slow we expect some deselection of the fast tests
         assert "deselected" in output
 

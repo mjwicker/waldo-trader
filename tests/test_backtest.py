@@ -238,7 +238,6 @@ def test_simultaneous_buy_signals_do_not_exhaust_capital():
     )
 
 
-@pytest.mark.slow
 def test_backtester_slow_full_metrics():
     """Slow integration-style test: more bars + real strategies (still deterministic)."""
     strategy = MeanReversionStrategy({"rsi_period": 10})

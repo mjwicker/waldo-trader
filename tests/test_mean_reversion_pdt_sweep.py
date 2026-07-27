@@ -209,7 +209,6 @@ def test_create_default_variants_grid_is_sensible(temp_results):
 # Test 3: Spot-check trade count guard for aggressive parameters
 # ════════════════════════════════════════════════════════════════════════════
 
-@pytest.mark.slow
 def test_aggressive_params_respects_trade_count_threshold(temp_results, monkeypatch):
     """Variant with stop_loss=1.5% and take_profit=2.0% respects 200-trade guard.
 
