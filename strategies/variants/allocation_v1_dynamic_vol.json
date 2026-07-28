@@ -1,9 +1,9 @@
 {
   "name": "v1_dynamic_vol",
-  "strategy": "mean_reversion",
   "changes": {
     "dynamic_allocation": "volatility_based",
     "growth_base": 0.5
   },
-  "description": "Volatility-based dynamic allocation"
+  "description": "Volatility-based dynamic allocation",
+  "strategy": "mean_reversion"
 }

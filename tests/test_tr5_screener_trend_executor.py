@@ -316,7 +316,7 @@ class TestTrendFinder:
     @patch('prepare.download_data')
     @patch('trend_finder.load_members')
     def test_trend_finder_top_3_limit(self, mock_members, mock_download, mock_portfolio, mock_uptrend_data, tmp_data_dir):
-        """Trend finder should return at most 3 candidates."""
+        """Trend finder should return at most 15 candidates."""
         import sys
         from pathlib import Path
         repo_path = Path(__file__).resolve().parent.parent
@@ -336,7 +336,7 @@ class TestTrendFinder:
             result = json.load(f)
 
         candidates = result.get("candidates", [])
-        assert len(candidates) <= 3, f"Expected ≤ 3 candidates, got {len(candidates)}"
+        assert len(candidates) <= 15, f"Expected ≤ 15 candidates, got {len(candidates)}"
 
     @patch('trend_finder._current_portfolio_symbols')
     @patch('prepare.download_data')

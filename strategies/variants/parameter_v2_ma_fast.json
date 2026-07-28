@@ -5,5 +5,5 @@
     "fast_ma": 20,
     "slow_ma": 100
   },
-  "description": "Fast MA crossover (20/100) — momentum family"
+  "description": "Fast MA crossover (20/100) \u2014 momentum family"
 }

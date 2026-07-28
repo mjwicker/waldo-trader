@@ -1,9 +1,9 @@
 {
   "name": "v1_variance_focus",
-  "strategy": "mean_reversion",
   "changes": {
     "focus_strategy": "high_variance",
     "min_improvement": 0.05
   },
-  "description": "Focus on high-variance levels, 5% min improvement"
+  "description": "Focus on high-variance levels, 5% min improvement",
+  "strategy": "mean_reversion"
 }

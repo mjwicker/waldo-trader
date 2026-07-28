@@ -235,7 +235,7 @@ class MeanReversionStrategy(BaseStrategy):
         for tf in active_timeframes:
             tf_prices = self._resample(prices, tf)
             if len(tf_prices) < self.bb_length:
-                logger.warning(
+                logger.debug(
                     "MeanReversionStrategy: insufficient data for timeframe '%s' "
                     "(have %d bars, need %d) — skipping this timeframe",
                     tf,

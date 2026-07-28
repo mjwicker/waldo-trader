@@ -1,6 +1,5 @@
 {
   "name": "v2_multi_timeframe",
-  "strategy": "mean_reversion",
   "changes": {
     "multi_timeframe": true,
     "timeframes": [
@@ -8,5 +7,6 @@
       "4h"
     ]
   },
-  "description": "Multi-timeframe alignment"
+  "description": "Multi-timeframe alignment",
+  "strategy": "mean_reversion"
 }

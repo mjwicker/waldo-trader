@@ -49,7 +49,7 @@ _logger = WaldoTraderLogger("research_loop")
 VARIANTS_DIR = Path("strategies/variants")
 RESULTS_DIR = Path("results")
 TSV_DIR = Path("results")
-BACKTEST_TIMEOUT_SECONDS = 180  # 3 minutes per backtest run
+BACKTEST_TIMEOUT_SECONDS = 300  # 5 minutes per backtest run
 DEFAULT_STRATEGY = "mean_reversion"
 
 # Keys actually consumed by _build_strategy_instance() per strategy family.

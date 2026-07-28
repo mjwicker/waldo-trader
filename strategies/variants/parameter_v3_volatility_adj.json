@@ -1,8 +1,8 @@
 {
   "name": "v3_volatility_adj",
-  "strategy": "mean_reversion",
   "changes": {
     "position_size_adjustment": "atr_based"
   },
-  "description": "ATR-based position sizing"
+  "description": "ATR-based position sizing",
+  "strategy": "mean_reversion"
 }

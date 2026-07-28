@@ -71,8 +71,7 @@ def test_load_market_data_tiny_dataset(monkeypatch, temp_results, tiny_tickers):
         return {t: _make_good_df(30) for t in tickers}
 
     monkeypatch.setattr("research_loop.download_data", fake_download)
-    monkeypatch.setattr("research_loop.GROWTH_TICKERS", tiny_tickers)
-    monkeypatch.setattr("research_loop.STABLE_TICKERS", [])
+    monkeypatch.setattr("research_loop.load_screened_tickers", lambda: (tiny_tickers, []))
 
     md = loop._load_market_data()
     assert len(md) == 1

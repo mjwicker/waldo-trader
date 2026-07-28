@@ -123,7 +123,7 @@ class TestLiveExecutorResolvesPartialSellQuantity:
 
     def test_resolve_sell_quantity_imported(self):
         src = (_REPO / "live_executor.py").read_text()
-        assert "from portfolio.lifecycle import resolve_sell_quantity" in src
+        assert "from portfolio.lifecycle import rank_buy_signals, resolve_sell_quantity" in src
 
     def test_sell_quantity_resolution_uses_resolve_sell_quantity(self):
         src = (_REPO / "live_executor.py").read_text()

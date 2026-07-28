@@ -1,6 +1,5 @@
 {
   "name": "v1_strong_drawdown",
-  "strategy": "mean_reversion",
   "changes": {
     "weights": {
       "sharpe": 0.2,
@@ -9,5 +8,6 @@
       "drawdown_penalty": 0.5
     }
   },
-  "description": "Stronger drawdown penalty (0.50)"
+  "description": "Stronger drawdown penalty (0.50)",
+  "strategy": "mean_reversion"
 }

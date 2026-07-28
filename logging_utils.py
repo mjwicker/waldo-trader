@@ -311,17 +311,17 @@ class WaldoTraderLogger:
         if self._file_handler:
             self._file_handler.setLevel(numeric)
 
-    def debug(self, msg: str) -> None:
-        self._logger.debug(msg)
+    def debug(self, msg: str, *args: object) -> None:
+        self._logger.debug(msg, *args)
 
-    def info(self, msg: str) -> None:
-        self._logger.info(msg)
+    def info(self, msg: str, *args: object) -> None:
+        self._logger.info(msg, *args)
 
-    def warn(self, msg: str) -> None:
-        self._logger.warning(msg)
+    def warn(self, msg: str, *args: object) -> None:
+        self._logger.warning(msg, *args)
 
-    def error(self, msg: str, exc_info: bool = False) -> None:
-        self._logger.error(msg, exc_info=exc_info)
+    def error(self, msg: str, *args: object, exc_info: bool = False) -> None:
+        self._logger.error(msg, *args, exc_info=exc_info)
 
     def close(self) -> None:
         """Close file handler and clean up."""
