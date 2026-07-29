@@ -5,7 +5,7 @@ against portfolio-level scores. Part of the [Waldo](https://github.com/mjwicker)
 local-first AI platform family.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.5.0-purple)](#)
+[![Version](https://img.shields.io/badge/Version-0.5.9-purple)](#)
 
 > **Research prototype · paper trading only.**  
 > This is not a live broker product, not financial advice, and not production
@@ -24,7 +24,7 @@ A local Python stack that:
 4. Keeps a **champion** config and mutates candidates (Karpathy-style autoresearch)  
 5. Optionally wires paper execution via Alpaca + optional broker MCP  
 
-**Meta-strategy overhaul (TR-1…TR-4, v0.5.0):** portfolio backtests,  
+**Meta-strategy overhaul (TR-1…TR-4, v0.5.9):** portfolio backtests,  
 `MetaStrategy` regime routing, confidence sizing, and evolvable **meta-config**
 (including C·σ deviation gates) via `python research_loop.py --meta`.
 
@@ -34,7 +34,7 @@ A local Python stack that:
 
 | Item | State |
 |------|--------|
-| Version | **v0.5.1** |
+| Version | **v0.5.9** |
 | Mode | Paper / research only |
 | License | MIT |
 | Secrets in git | No (`config/alpaca.json` ignored) |
