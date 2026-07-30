@@ -31,10 +31,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import subprocess
 import sys
-import faulthandler
 from datetime import datetime
 from pathlib import Path
 
@@ -56,26 +56,79 @@ _LOG_DIR.mkdir(exist_ok=True)
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(_REPO))
 
-from prepare import download_data, load_screened_tickers  # noqa: E402
-from regime_classifier import classify_candidates, strategy_family_for_regime  # noqa: E402
-from strategies.momentum import MomentumStrategy  # noqa: E402
-from strategies.mean_reversion import MeanReversionStrategy  # noqa: E402
-from strategies.meta import MetaStrategy  # noqa: E402
-from strategies.meta_config import (  # noqa: E402
+from alpaca_client import AlpacaPaperClient
+from logging_utils import emit_event, job_context, prepend_activity_log
+from portfolio.lifecycle import rank_buy_signals, resolve_sell_quantity
+from portfolio.manager import PortfolioManager
+from preflight import run_gates
+from prepare import download_data, load_screened_tickers
+from regime_classifier import (
+    classify_candidates,
+    strategy_family_for_regime,
+)
+from strategies.base import TradeSignal
+from strategies.mean_reversion import MeanReversionStrategy
+from strategies.meta import MetaStrategy
+from strategies.meta_config import (
     meta_config_from_champion,
     normalize_meta_config,
 )
-from alpaca_client import AlpacaPaperClient  # noqa: E402
-from preflight import run_gates  # noqa: E402
-from trading_calendar import is_trading_day  # noqa: E402
-from portfolio.manager import PortfolioManager  # noqa: E402
-from portfolio.lifecycle import rank_buy_signals, resolve_sell_quantity  # noqa: E402
-from strategies.base import TradeSignal  # noqa: E402
-from logging_utils import prepend_activity_log, emit_event, job_context  # noqa: E402
+from strategies.momentum import MomentumStrategy
+from trading_calendar import is_trading_day
 
 # Cross-run peak tracking for live trailing stops (avg_entry alone is not enough).
 _DATA_DIR = _REPO / "waldotrader_data"
 _POSITION_STATE_FILE = _DATA_DIR / "position_state.json"
+
+# ---------------------------------------------------------------------------
+# PDT (Pattern Day Trader) compliance gate (T-TRADER-ENTRY-1, Part B)
+# ---------------------------------------------------------------------------
+# SEC rule: an account with equity under $25,000 is limited to 3 day trades
+# (round-trip buy+sell of the same symbol on the same day) within any rolling
+# 5-trading-day window; a 4th flags/restricts the account. Alpaca already
+# tracks this per-account via ``daytrade_count`` — a live, broker-computed
+# count of day trades in the trailing 5-trading-day window — so this gate
+# reads that field (plus equity) straight off the real account object rather
+# than re-deriving the rolling window itself.
+_PDT_EQUITY_THRESHOLD = 25_000.0
+_PDT_DAY_TRADE_LIMIT = 3  # a 4th day trade while under threshold is the violation
+
+
+def pdt_gate_blocks_sell(account: dict) -> tuple[bool, str]:
+    """Hard, read-only PDT check against the real Alpaca account object.
+
+    Returns (blocked, reason). Blocks SELL orders (the leg that can complete
+    a same-day round trip) once the account is under the $25K equity
+    threshold and has already used up its 3 allowed day trades in the
+    trailing 5-trading-day window — submitting further sells could complete
+    a same-day round trip and trip the 4th-day-trade violation. Not aware of
+    which specific position was opened intraday (no per-trade entry-date
+    ledger exists yet), so this errs conservative: once the account is at
+    the cap, it treats every sell as day-trade-risk until Alpaca's own
+    rolling window rolls the account back under the limit — a hard,
+    strategy-logic-cannot-override gate, not a scoring heuristic.
+
+    Buys are never blocked here — a buy alone cannot complete a day trade.
+    """
+    if not isinstance(account, dict) or "error" in account:
+        # Unknown account state — fail safe means do NOT claim clearance.
+        # Callers should already have aborted on a failed account fetch
+        # (see _run_executor), so this branch is defensive only.
+        return True, "PDT gate: account state unavailable, blocking sell as a precaution"
+
+    equity = float(account.get("equity") or account.get("portfolio_value") or 0.0)
+    daytrade_count = int(account.get("daytrade_count") or 0)
+    pdt_flagged = bool(account.get("pattern_day_trader"))
+
+    if equity >= _PDT_EQUITY_THRESHOLD:
+        return False, ""
+    if daytrade_count >= _PDT_DAY_TRADE_LIMIT or pdt_flagged:
+        return True, (
+            f"PDT limit: equity=${equity:,.2f} < ${_PDT_EQUITY_THRESHOLD:,.0f}, "
+            f"daytrade_count={daytrade_count} (limit {_PDT_DAY_TRADE_LIMIT}), "
+            f"pattern_day_trader={pdt_flagged}"
+        )
+    return False, ""
 
 
 # ---------------------------------------------------------------------------
@@ -952,6 +1005,30 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
             orders_skipped.append((sig.symbol, f"market closed ({reason})"))
             return False
         assert client is not None
+        # PDT hard gate (T-TRADER-ENTRY-1, Part B) — sell-side only, checked
+        # right before submission so no strategy/signal-ranking path upstream
+        # can bypass it. See pdt_gate_blocks_sell docstring for why sells
+        # (not buys) are the gated leg.
+        if sig.action == "sell":
+            blocked, pdt_reason = pdt_gate_blocks_sell(account)
+            if blocked:
+                print(f"    [BLOCKED - PDT] {pdt_reason}")
+                emit_event(
+                    "PDT_LIMIT_WARNING",
+                    job="executor",
+                    severity="WARN",
+                    message=pdt_reason,
+                    symbol=sig.symbol,
+                    phase=args.phase,
+                    corr_id=ctx.corr_id,
+                    metrics={
+                        "equity": account.get("equity") if isinstance(account, dict) else None,
+                        "daytrade_count": account.get("daytrade_count") if isinstance(account, dict) else None,
+                        "pattern_day_trader": account.get("pattern_day_trader") if isinstance(account, dict) else None,
+                    },
+                )
+                orders_skipped.append((sig.symbol, pdt_reason))
+                return False
         result = client.submit_order(sig.symbol, qty, sig.action)
         if "error" in result:
             print(f"    [ERROR] {result['error']}")

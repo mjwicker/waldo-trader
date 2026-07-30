@@ -293,3 +293,203 @@ class TestWaldoTraderLoggerExcInfo:
                 mock_stdlib_error.assert_called_once()
                 call_args = mock_stdlib_error.call_args
                 assert call_args[1].get("exc_info") is True
+
+
+# ────────────────── get_account() PDT fields (T-TRADER-ENTRY-1, Part B) ──────
+
+class TestAlpacaClientGetAccountPDTFields:
+    """Tests for PDT-related fields returned by get_account() (equity, pattern_day_trader, daytrade_count)."""
+
+    def test_get_account_returns_equity_field(self, temp_config, mock_trading_client):
+        """get_account() returns 'equity' field from account object."""
+        mock_account = MagicMock()
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 50000.0
+        mock_account.buying_power = 50000.0
+        mock_account.portfolio_value = 100000.0
+        mock_account.currency = "USD"
+        mock_account.equity = 99000.0  # Real account equity
+        mock_account.pattern_day_trader = False
+        mock_account.daytrade_count = 1
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            assert "equity" in result
+            assert result["equity"] == 99000.0
+
+    def test_get_account_returns_pattern_day_trader_field(self, temp_config, mock_trading_client):
+        """get_account() returns 'pattern_day_trader' field as boolean."""
+        mock_account = MagicMock()
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 50000.0
+        mock_account.buying_power = 50000.0
+        mock_account.portfolio_value = 100000.0
+        mock_account.currency = "USD"
+        mock_account.equity = 100000.0
+        mock_account.pattern_day_trader = True  # Flagged
+        mock_account.daytrade_count = 3
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            assert "pattern_day_trader" in result
+            assert result["pattern_day_trader"] is True
+            assert isinstance(result["pattern_day_trader"], bool)
+
+    def test_get_account_returns_daytrade_count_field(self, temp_config, mock_trading_client):
+        """get_account() returns 'daytrade_count' field as integer."""
+        mock_account = MagicMock()
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 50000.0
+        mock_account.buying_power = 50000.0
+        mock_account.portfolio_value = 100000.0
+        mock_account.currency = "USD"
+        mock_account.equity = 100000.0
+        mock_account.pattern_day_trader = False
+        mock_account.daytrade_count = 2  # In 5-trading-day window
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            assert "daytrade_count" in result
+            assert result["daytrade_count"] == 2
+            assert isinstance(result["daytrade_count"], int)
+
+    def test_get_account_fallback_equity_to_portfolio_value(self, temp_config, mock_trading_client):
+        """If account object lacks 'equity' attr, fall back to portfolio_value."""
+        mock_account = MagicMock(spec=["status", "cash", "buying_power", "portfolio_value", "currency", "pattern_day_trader", "daytrade_count"])
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 50000.0
+        mock_account.buying_power = 50000.0
+        mock_account.portfolio_value = 100000.0
+        mock_account.currency = "USD"
+        # Note: equity attribute is not in the spec, so getattr will use the default (portfolio_value)
+        mock_account.pattern_day_trader = False
+        mock_account.daytrade_count = 0
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            # Should fall back to portfolio_value (equity attribute doesn't exist)
+            assert "equity" in result
+            assert result["equity"] == 100000.0  # Falls back to portfolio_value
+
+    def test_get_account_fallback_pattern_day_trader_to_false(self, temp_config, mock_trading_client):
+        """If account object lacks 'pattern_day_trader' attr, default to False."""
+        mock_account = MagicMock(spec=["status", "cash", "buying_power", "portfolio_value", "currency", "equity", "daytrade_count"])
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 50000.0
+        mock_account.buying_power = 50000.0
+        mock_account.portfolio_value = 100000.0
+        mock_account.currency = "USD"
+        mock_account.equity = 100000.0
+        # Note: pattern_day_trader attribute is not in the spec, so getattr will use the default (False)
+        mock_account.daytrade_count = 0
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            assert "pattern_day_trader" in result
+            assert result["pattern_day_trader"] is False  # Defaults to False
+
+    def test_get_account_fallback_daytrade_count_to_zero(self, temp_config, mock_trading_client):
+        """If account object lacks 'daytrade_count' attr, default to 0."""
+        mock_account = MagicMock(spec=["status", "cash", "buying_power", "portfolio_value", "currency", "equity", "pattern_day_trader"])
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 50000.0
+        mock_account.buying_power = 50000.0
+        mock_account.portfolio_value = 100000.0
+        mock_account.currency = "USD"
+        mock_account.equity = 100000.0
+        mock_account.pattern_day_trader = False
+        # Note: daytrade_count attribute is not in the spec, so getattr will use the default (0)
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            assert "daytrade_count" in result
+            assert result["daytrade_count"] == 0  # Defaults to 0
+
+    def test_get_account_all_pdt_fields_present_and_typed(self, temp_config, mock_trading_client):
+        """get_account() result includes all three PDT fields with correct types."""
+        mock_account = MagicMock()
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 25000.0
+        mock_account.buying_power = 25000.0
+        mock_account.portfolio_value = 50000.0
+        mock_account.currency = "USD"
+        mock_account.equity = 50000.0
+        mock_account.pattern_day_trader = False
+        mock_account.daytrade_count = 1
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            # Verify all three PDT-related fields are present
+            assert "equity" in result
+            assert "pattern_day_trader" in result
+            assert "daytrade_count" in result
+
+            # Verify types
+            assert isinstance(result["equity"], float)
+            assert isinstance(result["pattern_day_trader"], bool)
+            assert isinstance(result["daytrade_count"], int)
+
+    def test_get_account_pdt_fields_survive_error_handling(self, temp_config, mock_trading_client):
+        """Even when API error occurs, get_account() returns error dict (PDT fields not relevant)."""
+        mock_trading_client.get_account.side_effect = Exception("API Error")
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            with patch("alpaca_client.logger"):
+                with patch("alpaca_client.emit_event"):
+                    client = AlpacaPaperClient(config_path=temp_config)
+                    result = client.get_account()
+
+                    # On error, should return error dict
+                    assert isinstance(result, dict)
+                    assert "error" in result
+
+    def test_get_account_pdt_fields_with_zero_equity(self, temp_config, mock_trading_client):
+        """Low equity scenarios (e.g., $5K) should return correct values for PDT gate."""
+        mock_account = MagicMock()
+        mock_account.status = "ACTIVE"
+        mock_account.cash = 5000.0
+        mock_account.buying_power = 5000.0
+        mock_account.portfolio_value = 10000.0
+        mock_account.currency = "USD"
+        mock_account.equity = 10000.0  # Low equity
+        mock_account.pattern_day_trader = False
+        mock_account.daytrade_count = 3  # At PDT limit
+
+        mock_trading_client.get_account.return_value = mock_account
+
+        with patch("alpaca_client.TradingClient", return_value=mock_trading_client):
+            client = AlpacaPaperClient(config_path=temp_config)
+            result = client.get_account()
+
+            # PDT gate will use these values
+            assert result["equity"] == 10000.0  # Below $25K threshold
+            assert result["daytrade_count"] == 3  # At limit
+            assert result["pattern_day_trader"] is False  # Not flagged (yet)

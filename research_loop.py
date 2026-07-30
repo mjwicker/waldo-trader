@@ -101,6 +101,28 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
 # Defined here (not imported) to avoid a circular import — run_backtest_experiment
 # imports _run_real_backtest and _convert_yfinance_to_backtest_format from this module.
 
+# Activity-bonus floor/ceiling (T-TRADER-ENTRY-1): a strategy trading at
+# ~1x/year scores near-zero on the activity term; 24+x/year gets full credit.
+# These are trade FREQUENCY bounds, not a target — anything at or above the
+# ceiling is treated as "active enough", it does not need to trade more.
+_ACTIVITY_FLOOR_TRADES_PER_YEAR = 1.0
+_ACTIVITY_CEILING_TRADES_PER_YEAR = 24.0
+
+
+def _activity_factor(trades_per_year: float | None) -> float:
+    """Map a trades/year figure to a [0, 1] activity credit.
+
+    Returns 1.0 (full credit, no penalty) when trades_per_year is None — this
+    keeps existing call sites that don't have trade-frequency data on hand
+    (e.g. legacy index rows without a trade_profile) backward compatible
+    instead of silently zeroing their score.
+    """
+    if trades_per_year is None:
+        return 1.0
+    span = _ACTIVITY_CEILING_TRADES_PER_YEAR - _ACTIVITY_FLOOR_TRADES_PER_YEAR
+    return min(max((trades_per_year - _ACTIVITY_FLOOR_TRADES_PER_YEAR) / span, 0.0), 1.0)
+
+
 def _composite_score(
     sharpe: float,
     max_drawdown_pct: float,
@@ -108,17 +130,20 @@ def _composite_score(
     weights: dict[str, float] | None = None,
     win_rate: float = 0.0,
     sortino: float | None = None,
+    trades_per_year: float | None = None,
 ) -> float:
     """
     Composite score for a backtest result.
 
     Default (no weights): sharpe * (1 - max_drawdown_fraction) * profit_factor
+    * activity_factor.
 
     With weights dict (from variant config "changes.weights"): weighted sum of
     normalized metric components. Each component is scaled to [0, 1] before
     weighting so the weights are meaningful across metrics with different ranges.
     Supported weight keys: "sharpe", "profit_factor", "win_rate",
-    "drawdown_penalty", "sortino". Unknown keys are silently ignored.
+    "drawdown_penalty", "sortino", "activity". Unknown keys are silently
+    ignored.
 
     Args:
         sharpe: Annualized Sharpe ratio.
@@ -127,6 +152,13 @@ def _composite_score(
         weights: Optional dict mapping metric name → weight (should sum to ~1.0).
         win_rate: Fraction of winning trades (0–1). Used only when weights provided.
         sortino: Annualized Sortino ratio. Falls back to sharpe if None.
+        trades_per_year: Trade frequency (from trade_profile's "trades_per_year",
+            the field already computed by compute_trade_profile()). None means
+            "unknown" — treated as full activity credit for backward
+            compatibility (T-TRADER-ENTRY-1: added so the composite score
+            stops rewarding strategies that generate ~0 trades/year with the
+            "fewer trades → lower drawdown → higher score" loophole; see
+            _activity_factor).
 
     Returns:
         Composite score >= 0.0. Returns 0.0 for degenerate inputs.
@@ -138,9 +170,13 @@ def _composite_score(
     if pf_capped <= 0:
         return 0.0
 
+    activity = _activity_factor(trades_per_year)
+
     if not weights:
-        # Default multiplicative formula — backward compatible.
-        return max(sharpe * (1.0 - dd_fraction) * pf_capped, 0.0)
+        # Default multiplicative formula — backward compatible, now gated by
+        # the activity factor so a never-trades variant can't win on an
+        # inflated profit_factor/near-zero drawdown alone (T-TRADER-ENTRY-1).
+        return max(sharpe * (1.0 - dd_fraction) * pf_capped * activity, 0.0)
 
     # Weighted-sum path: normalize each metric to [0, 1] then apply weights.
     # Sharpe/Sortino capped at 3.0 ("excellent" threshold); PF normalized to 10.
@@ -151,6 +187,7 @@ def _composite_score(
         "win_rate": min(max(win_rate, 0.0), 1.0),
         "drawdown_penalty": 1.0 - dd_fraction,
         "sortino": min(max(effective_sortino, 0.0), 3.0) / 3.0,
+        "activity": activity,
     }
     score = sum(weights.get(k, 0.0) * v for k, v in components.items())
     return max(score, 0.0)
@@ -1246,6 +1283,7 @@ class ResearchLoop:
                             sharpe=sharpe,
                             max_drawdown_pct=drawdown,
                             profit_factor=pf,
+                            trades_per_year=row.get("trades_per_year"),
                         )
                         scores_by_hash.setdefault(ph, []).append(score)
             except Exception:
@@ -1861,6 +1899,10 @@ class ResearchLoop:
             return "degenerate"
 
         # Compute composite score — use variant weights when available.
+        # trades_per_year (T-TRADER-ENTRY-1) comes from trade_profile, already
+        # computed by compute_trade_profile() in _run_real_backtest — this is
+        # the activity signal that keeps a never-trades variant from winning
+        # promotion purely on an inflated profit_factor / near-zero drawdown.
         score = _composite_score(
             sharpe=result.get("sharpe", 0.0),
             max_drawdown_pct=result.get("max_drawdown", 0.0),
@@ -1868,6 +1910,7 @@ class ResearchLoop:
             weights=weights,
             win_rate=win_rate,
             sortino=result.get("sortino"),
+            trades_per_year=(result.get("trade_profile") or {}).get("trades_per_year"),
         )
         result["composite_score"] = score
 
@@ -2551,6 +2594,7 @@ class ResearchLoop:
                 sharpe=result.get("sharpe", 0.0),
                 max_drawdown_pct=result.get("max_drawdown", 0.0),
                 profit_factor=result.get("profit_factor", 0.0),
+                trades_per_year=(result.get("trade_profile") or {}).get("trades_per_year"),
             ),
             # per_symbol_scores: analysis breakdown from _compute_per_symbol_scores (TR-1).
             # Empty dict for champions promoted from the single-stock path (run()).

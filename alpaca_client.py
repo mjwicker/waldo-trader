@@ -6,14 +6,16 @@ Simple, clean wrapper around alpaca-py SDK.
 Designed to work with our PortfolioManager and strategies.
 """
 
-from pathlib import Path
 import json
 import time
 from datetime import datetime
+from pathlib import Path
+
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest
 from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import MarketOrderRequest
 from rich.console import Console
+
 from logging_utils import WaldoTraderLogger, emit_event
 
 console = Console()
@@ -99,6 +101,14 @@ class AlpacaPaperClient:
                 "buying_power": float(account.buying_power),
                 "portfolio_value": float(account.portfolio_value),
                 "currency": account.currency,
+                # T-TRADER-ENTRY-1 (PDT gate): equity + Alpaca's own rolling
+                # 5-trading-day day-trade counter, read straight off the real
+                # account object — the SEC PDT rule (>=4 day trades in 5
+                # trading days on an account under $25K equity) is enforced
+                # against these two fields in live_executor.py.
+                "equity": float(getattr(account, "equity", account.portfolio_value)),
+                "pattern_day_trader": bool(getattr(account, "pattern_day_trader", False)),
+                "daytrade_count": int(getattr(account, "daytrade_count", 0) or 0),
                 "last_updated": datetime.now().isoformat()
             }
         except Exception as e:
@@ -256,8 +266,9 @@ class AlpacaPaperClient:
             return []
 
         try:
-            from alpaca.trading.requests import GetPortfolioHistoryRequest
             from datetime import timezone
+
+            from alpaca.trading.requests import GetPortfolioHistoryRequest
 
             req = GetPortfolioHistoryRequest(period=period, timeframe=timeframe)
             history = self.client.get_portfolio_history(req)
@@ -283,10 +294,10 @@ class AlpacaPaperClient:
             return []
 
         try:
-            from alpaca.data.requests import StockBarsRequest
+
             from alpaca.data.enums import Adjustment
+            from alpaca.data.requests import StockBarsRequest
             from alpaca.data.timeframe import TimeFrame
-            from datetime import timezone
 
             tf_map = {
                 "1D": TimeFrame.Day,
