@@ -42,6 +42,20 @@ class TestWaldoTraderLoggerArgsForwarding:
         output = buf.getvalue()
         assert "warn bar 7" in output
 
+    def test_warning_alias_matches_warn(self, logger):
+        """warning() must exist and behave identically to warn() — a linter or
+
+        future contributor assuming the stdlib logging.Logger name ("warning")
+        instead of this class's own name ("warn") must not hit an
+        AttributeError. See T-TRADER-ENTRY-1 cycle notes: an unscoped ruff
+        auto-fix pass once silently renamed a warn() call to warning(),
+        which would have crashed since this alias didn't exist yet.
+        """
+        waldo_logger, buf = logger
+        waldo_logger.warning("warning %s %s", "qux", 5)
+        output = buf.getvalue()
+        assert "warning qux 5" in output
+
     def test_error_accepts_args(self, logger):
         waldo_logger, buf = logger
         waldo_logger.error("error %s %s", "baz", 3)

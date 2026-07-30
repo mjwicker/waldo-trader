@@ -320,6 +320,10 @@ class WaldoTraderLogger:
     def warn(self, msg: str, *args: object) -> None:
         self._logger.warning(msg, *args)
 
+    def warning(self, msg: str, *args: object) -> None:
+        """Alias for warn() — some callers/tools assume the stdlib logging name."""
+        self.warn(msg, *args)
+
     def error(self, msg: str, *args: object, exc_info: bool = False) -> None:
         self._logger.error(msg, *args, exc_info=exc_info)
 
