@@ -27,7 +27,7 @@ Usage:
   python scheduled_research.py
 
 Cron (canonical):
-  0 18 * * 0 cd ~/Documents/Waldo/WaldoTrader && NUMBA_NUM_THREADS=1 NUMBA_CACHE_DIR=~/Documents/Waldo/WaldoTrader/logs/numba_cache $HOME/.local/bin/uv run python scheduled_research.py >> logs/scheduled_$(date +\\%Y\\%m\\%d).log 2>&1
+  0 18 * * 0 cd /path/to/WaldoTrader && NUMBA_NUM_THREADS=1 NUMBA_CACHE_DIR=/path/to/WaldoTrader/logs/numba_cache $HOME/.local/bin/uv run python scheduled_research.py >> logs/scheduled_$(date +\\%Y\\%m\\%d).log 2>&1
 
   NUMBA_NUM_THREADS=1 alone did not fix the Sunday segfaults (still occurred
   2026-07-19, 2026-07-26, 2026-08-02) — kept here because it's still a sane
