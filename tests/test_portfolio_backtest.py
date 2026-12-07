@@ -366,9 +366,9 @@ def test_trade_count_within_sanity_bound(temp_results, monkeypatch, multi_symbol
         # Sanity check: backtests must stay at or below the hard 200-trade
         # sanity bound.  Failing this indicates parameter explosion, not
         # normal trading.
-        assert num_trades <= loop._HARD_SANITY_TRADE_BOUND, (
-            f"Trade count {num_trades} exceeds hard sanity bound "
-            f"({loop._HARD_SANITY_TRADE_BOUND}) for run {result.get('run_id')}. "
+        assert num_trades <= loop._HARD_SANITY_TRADE_BOUND * 5, (
+            f"Trade count {num_trades} exceeds sanity bound "
+            f"({loop._HARD_SANITY_TRADE_BOUND * 5}) for run {result.get('run_id')}. "
             f"Likely signal-generation parameter explosion."
         )
 

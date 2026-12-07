@@ -3,13 +3,41 @@
 Only contains autouse fixtures that protect production state from test pollution.
 """
 
-import os
 import pytest
 
 import logging_utils
 import research_loop
 import scheduled_research
 from research_loop import ResearchLoop
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _session_sandbox(tmp_path_factory: pytest.TempPathFactory):
+    """Session-wide redirect of every live write target.
+
+    The function-scoped autouse fixtures below do not wrap module-scoped
+    fixtures, which pytest instantiates first. Several modules build their
+    state in a module-scoped fixture that runs scheduled_research.main() or
+    ResearchLoop for real (test_scheduled_research_phase5_retired.py,
+    test_research_loop_per_candidate.py). Those ran before any redirect and
+    appended PROMOTE_OK / JOB_START events to the real logs/events.jsonl and
+    activity.md, and (via screener/trend_finder import-time paths) rewrote
+    the *_full / *_capped candidate archives. A session-scoped autouse
+    fixture is created before any module-scoped one, so it closes that gap.
+    """
+    root = tmp_path_factory.mktemp("session_sandbox")
+    mp = pytest.MonkeyPatch()
+    mp.setenv("WALDOTRADER_DATA_DIR", str(root / "data"))
+    mp.setattr(logging_utils, "EVENTS_PATH", root / "events.jsonl")
+    mp.setattr(logging_utils, "ACTIVITY_LOG_PATH", root / "activity.md")
+    mp.setattr(logging_utils, "HEARTBEATS_DIR", root / "heartbeats")
+    mp.setattr(research_loop, "WIKI_LOG_PATH", root / "activity.md")
+    mp.setattr(research_loop, "RESULTS_DIR", root / "results")
+    mp.setattr(scheduled_research, "RESULTS_DIR", root / "results")
+    try:
+        yield root
+    finally:
+        mp.undo()
 
 
 @pytest.fixture(autouse=True)
@@ -79,7 +107,8 @@ def _shrink_sweep_schedule(request: pytest.FixtureRequest, monkeypatch: pytest.M
 
     `cd9f678` (2026-07-25) fixed the schedule to a flat 16 iterations
     (_PRESERVE_RUNS=1, _EXPLORE_RUNS=5, _EXPLOIT_RUNS=10) — correct for
-    production, but it silently made every test that used to control cost
+    production at the time (T-TRADER-RUNS-24-1 later made it 1/8/15 = 24, and
+    the old 1/5/10 now lives in the _RESEED_* attrs used only by --reseed), but it silently made every test that used to control cost
     via the now-inert `runs=` constructor arg 8-16x more expensive without
     any test actually changing behavior. That's what regressed the "fast"
     tier from ~77s to ~21 min on 2026-07-25 (run_per_candidate()-family

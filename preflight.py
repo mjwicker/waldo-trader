@@ -180,7 +180,7 @@ def gate1_backtest_quality(results: list[dict[str, object]]) -> tuple[bool, str]
             s = float(str(raw))  # type: ignore[arg-type]
         except (ValueError, TypeError):
             continue
-        if not math.isnan(s):
+        if math.isfinite(s):
             sharpe_values.append(s)
     if not sharpe_values:
         return (False, "Gate 1 FAIL: no valid Sharpe values in last 5 runs")

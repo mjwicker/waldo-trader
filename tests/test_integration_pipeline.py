@@ -45,20 +45,57 @@ how long that takes. Confirmed live: this test ran past its own 300s guard
 for 19+ minutes with no effect. `@pytest.mark.timeout(..., method="thread")`
 runs the test body in a daemon thread pytest-timeout manages directly, so a
 timeout actually fails the test rather than silently waiting anyway.
+
+2026-08-16 (T-TEST-SLOW-TRADER-PIPELINE-1): profiled the remaining cost after
+the 2026-07-25 universe bound + autouse 1/1/1 schedule shrink
+(`tests/conftest.py::_shrink_sweep_schedule`). Not model loading (no LLM) and
+not data prep:
+
+    import_s              0.506
+    download_data(5, cache_only)  0.023
+    loop.run()            ~414s projected (21/30 backtests measured)
+
+    21 completed backtests: sum=290.0s min=11.58s max=26.86s mean=13.81s
+    10 mean_reversion JSON variants x 3 schedule slots = 30 backtests
+    projected_30 = 414.3s (matches p95 430.8s on 41ee1f)
+
+Time is the real vectorized backtest over 5 symbols x ~1255 bars, once per
+variant per schedule slot. Split follows the same bound as
+`test_scheduled_research_phase5_retired.py`: default path keeps the real
+ResearchLoop + real cached CSVs + the same assertions, but 2 tickers and 1
+variant (3 backtests). The original 5-ticker x all-variants sweep stays as
+an opt-in (`WALDOTRADER_FULL_PIPELINE=1`) so a real end-to-end path remains.
 """
 
+import json
 import math
+import os
 from pathlib import Path
 
 import pytest
 
+import research_loop
 from prepare import download_data
 from research_loop import ResearchLoop
 
-# A handful of real, already-cached symbols (data/*_5y.csv) — enough history
-# and diversity to exercise real buy/sell round-trips without depending on
-# the full ~1637-symbol production screener universe or a live network call.
+# Original 5-ticker sample (data/*_5y.csv) — kept for the opt-in full sweep.
 _SAMPLE_TICKERS = ["AAPL", "AES", "AFL", "AGG", "AIZ"]
+
+# Default-path bound — same pair phase5_retired already uses. Real cache
+# hits, enough diversity (equity + bond ETF) to produce buy/sell round-trips.
+_FAST_TICKERS = ["AAPL", "AGG"]
+
+# Copy of strategies/variants/parameter_v1_rsi_25.json — one recognized
+# mean_reversion variant is enough to exercise the real backtest path.
+_FAST_VARIANT = {
+    "name": "v1_rsi_25",
+    "changes": {
+        "rsi_oversold": 25,
+        "take_profit": 0.1,
+    },
+    "description": "RSI oversold 25, take-profit 10%",
+    "strategy": "mean_reversion",
+}
 
 
 @pytest.fixture
@@ -67,31 +104,20 @@ def isolated_results(tmp_path: Path):
     return tmp_path / "results"
 
 
-@pytest.mark.slow
-@pytest.mark.timeout(1800, method="thread")  # 30min: real bound observed ~15-20min
-def test_real_pipeline_produces_round_trips(isolated_results):
+def _bound_variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point ResearchLoop at a 1-variant dir (same idea as phase5_retired)."""
+    variants_dir = tmp_path / "variants"
+    variants_dir.mkdir()
+    (variants_dir / "parameter_v1_rsi_25.json").write_text(json.dumps(_FAST_VARIANT))
+    monkeypatch.setattr(research_loop, "VARIANTS_DIR", variants_dir)
+
+
+def _assert_round_trips(summary: dict) -> None:
     """
     At least one variant must produce a completed sell trade when run against
     real cached market data.  win_rate > 0 and finite profit_factor are the
     minimum bar for a non-degenerate backtest.
     """
-    loop = ResearchLoop(
-        strategy_name="mean_reversion",
-        runs=1,
-        champion_threshold=0.0,
-        output_dir=isolated_results,
-    )
-    # Pre-populate so _load_market_data()'s `if not self.market_data:` guard
-    # skips the full-universe screener fetch entirely — same real cached CSVs
-    # production uses, just a handful of symbols instead of all of them.
-    loop.market_data = download_data(_SAMPLE_TICKERS)
-    assert loop.market_data, (
-        f"download_data({_SAMPLE_TICKERS}) returned nothing — expected cache "
-        "hits from data/*_5y.csv; check the sample tickers still have cache files"
-    )
-
-    summary = loop.run()
-
     all_results = summary["all_results"]
     assert all_results, "ResearchLoop produced no results at all"
 
@@ -137,3 +163,51 @@ def test_real_pipeline_produces_round_trips(isolated_results):
     assert finite_pf, (
         "profit_factor is inf in every completed run — no realized P&L recorded"
     )
+
+
+def _run_real_pipeline(tickers: list[str], output_dir: Path) -> dict:
+    loop = ResearchLoop(
+        strategy_name="mean_reversion",
+        runs=1,
+        champion_threshold=0.0,
+        output_dir=output_dir,
+    )
+    # Pre-populate so _load_market_data()'s `if not self.market_data:` guard
+    # skips the full-universe screener fetch entirely — same real cached CSVs
+    # production uses, just a handful of symbols instead of all of them.
+    # cache_only=True ensures the test is structurally offline-safe: no network
+    # fallback, no unbounded delays waiting for yfinance, no timing assumptions.
+    loop.market_data = download_data(tickers, cache_only=True)
+    assert loop.market_data, (
+        f"download_data({tickers}, cache_only=True) returned nothing — "
+        "expected cache hits from data/*_5y.csv; check the sample tickers still "
+        "have cache files"
+    )
+    return loop.run()
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(180, method="thread")  # bounded: 2 tickers x 1 variant x 1/1/1
+def test_real_pipeline_produces_round_trips(isolated_results, tmp_path, monkeypatch):
+    """
+    At least one variant must produce a completed sell trade when run against
+    real cached market data.  win_rate > 0 and finite profit_factor are the
+    minimum bar for a non-degenerate backtest.
+    """
+    _bound_variants(tmp_path, monkeypatch)
+    summary = _run_real_pipeline(_FAST_TICKERS, isolated_results)
+    _assert_round_trips(summary)
+
+
+@pytest.mark.timeout(1800, method="thread")  # 30min: original 5-ticker x all-variants
+@pytest.mark.skipif(
+    os.environ.get("WALDOTRADER_FULL_PIPELINE") != "1",
+    reason=(
+        "opt-in full 5-ticker x all-variants sweep "
+        "(~414s); set WALDOTRADER_FULL_PIPELINE=1"
+    ),
+)
+def test_real_pipeline_produces_round_trips_full_sample(isolated_results):
+    """Original 5-ticker x all-variants path. Opt-in only — see module docstring."""
+    summary = _run_real_pipeline(_SAMPLE_TICKERS, isolated_results)
+    _assert_round_trips(summary)

@@ -15,7 +15,8 @@ from dataclasses import dataclass
 import numpy as np
 import argparse
 
-from strategies.base import BaseStrategy, TradeSignal
+from strategies.base import BaseStrategy, PrefixView, TradeSignal
+from strategies.meta_sizing import attach_portfolio, mark_to_market_equity
 from alpaca_client import AlpacaPaperClient
 from logging_utils import WaldoTraderLogger
 from trading_calendar import is_trading_day
@@ -139,6 +140,8 @@ class Backtester:
         position_size_adjustment: str = "equal",
         dynamic_allocation: str = "equal",
         growth_base: float = 1.0,
+        reserve_pct: float = 0.20,
+        max_hold_days: int = 0,
     ):
         """
         Initialize the backtester.
@@ -163,6 +166,12 @@ class Backtester:
                 inverse-volatility weight when dynamic_allocation="volatility_based"
                 (default 1.0).  Higher values shrink the relative impact of
                 volatility differences across symbols.
+            reserve_pct: Fraction of cash to keep as a floor when sizing
+                positions (default 0.20).  Evolvable per variant so strategies
+                can discover their own risk budget.
+            max_hold_days: Maximum calendar days a position can be held before
+                auto-liquidating (0 = disabled).  Evolvable so the research
+                loop can penalise zombie positions that never trigger exit rules.
         """
         self.strategy = strategy
         self.dry_run = dry_run
@@ -171,6 +180,8 @@ class Backtester:
         self.position_size_adjustment = position_size_adjustment
         self.dynamic_allocation = dynamic_allocation
         self.growth_base = growth_base
+        self.reserve_pct = reserve_pct
+        self.max_hold_days = max_hold_days
         self.alpaca_client: Optional[AlpacaPaperClient] = None
 
         # Internal state
@@ -361,7 +372,12 @@ class Backtester:
                 qty_after = (
                     self.positions[symbol].quantity if symbol in self.positions else 0.0
                 )
-                family = infer_strategy_family(self.strategy, signal.reason)
+                family = (
+                    getattr(signal, "strategy_family", None)
+                    or infer_strategy_family(self.strategy, signal.reason)
+                )
+                if family not in ("momentum", "mean_reversion"):
+                    family = infer_strategy_family(self.strategy, signal.reason)
                 self.trades.append(Trade(
                     symbol=symbol,
                     action="buy",
@@ -393,7 +409,12 @@ class Backtester:
                     qty_remaining = position.quantity if position.quantity > 1e-12 else 0.0
                     is_partial = qty_remaining > 1e-12
                     exit_kind = classify_exit_kind(signal.reason, is_partial)
-                    family = infer_strategy_family(self.strategy, signal.reason)
+                    family = (
+                        getattr(signal, "strategy_family", None)
+                        or infer_strategy_family(self.strategy, signal.reason)
+                    )
+                    if family not in ("momentum", "mean_reversion"):
+                        family = infer_strategy_family(self.strategy, signal.reason)
 
                     # Record trade
                     self.trades.append(Trade(
@@ -566,7 +587,7 @@ class Backtester:
         if n_signals <= 0 or cash <= 0:
             return {}
 
-        tradeable = cash * (1.0 - reserve_pct)
+        tradeable = cash * (1.0 - self.reserve_pct)
         symbols = signal_symbols or []
 
         if (
@@ -611,7 +632,7 @@ class Backtester:
         """
         if n_signals <= 0 or cash <= 0:
             return 0.0
-        return (cash * (1.0 - reserve_pct)) / n_signals
+        return (cash * (1.0 - self.reserve_pct)) / n_signals
 
     def _update_equity(self, current_time: datetime):
         """Update equity curve with current portfolio value."""
@@ -691,6 +712,12 @@ class Backtester:
             if is_trading_day(ts)
         ]
 
+        # Strategies that declare supports_indexed_series get zero-copy
+        # PrefixView series (bar index plus a reference to the full series) so
+        # they can compute rolling indicators once and read value[i] per bar.
+        # Every other strategy keeps receiving a freshly sliced list.
+        indexed_series = bool(getattr(self.strategy, "supports_indexed_series", False))
+
         # Iterate only trading bars. Use orig_i for data slicing (prices lists are
         # aligned to the original all_timestamps).
         for bar_idx, (i, timestamp) in enumerate(trading_bars):
@@ -703,19 +730,35 @@ class Backtester:
 
                 if i < len(prices):
                     # Historical data up to current point
+                    if indexed_series:
+                        prices_arg = PrefixView(prices, i + 1)
+                        volumes_arg = PrefixView(volumes, i + 1) if volumes else []
+                    else:
+                        prices_arg = prices[:i+1]
+                        volumes_arg = volumes[:i+1] if volumes else []
                     market_data[symbol] = {
-                        "prices": prices[:i+1],
-                        "volumes": volumes[:i+1] if volumes else [],
+                        "prices": prices_arg,
+                        "volumes": volumes_arg,
                         "entry_price": (
                             data.get("entry_price") or
                             (prices[0] if prices else 0)
                         ),
                         "bar_time": timestamp,
                     }
+                    if indexed_series:
+                        market_data[symbol]["bar_index"] = i
 
                     # Add current position info if we have a position
                     if symbol in self.positions:
                         market_data[symbol]["entry_price"] = self.positions[symbol].entry_price
+
+            pos_qty = {sym: pos.quantity for sym, pos in self.positions.items()}
+            bar_equity = mark_to_market_equity(
+                self.current_capital, pos_qty, market_data
+            )
+            market_data = attach_portfolio(
+                market_data, self.current_capital, bar_equity
+            )
 
             # Get signals from strategy
             signals = self.strategy.generate_signals(market_data)
@@ -738,7 +781,10 @@ class Backtester:
                     atr_by_symbol: Dict[str, float] = {}
                     for sig in buy_signals:
                         sym_prices = historical_data.get(sig.symbol, {}).get("prices", [])
-                        prices_so_far = sym_prices[:i + 1] if sym_prices else []
+                        # _compute_atr only reads the trailing 14 day-over-day
+                        # changes (15 prices), so hand it that tail, not a copy
+                        # of the whole history.
+                        prices_so_far = sym_prices[max(0, i - 14):i + 1] if sym_prices else []
                         atr_by_symbol[sig.symbol] = self._compute_atr(prices_so_far)
 
                     buy_syms = [s.symbol for s in buy_signals]
@@ -766,6 +812,9 @@ class Backtester:
 
                 for signal in signals:
                     if signal.action == "buy":
+                        if getattr(signal, "qty_is_shares", False) and signal.quantity > 0:
+                            # Meta family clips already set a whole-share count.
+                            continue
                         if signal.quantity <= 0:
                             # No sizing hint — use full equal-weight allocation.
                             dollars = alloc.get(signal.symbol, 0.0)
@@ -794,6 +843,29 @@ class Backtester:
                 sym: pos.quantity for sym, pos in self.positions.items()
             }
 
+            # ── Time-based exit: auto-liquidate positions held longer than max_hold_days ──
+            if self.max_hold_days > 0:
+                for symbol in list(self.positions.keys()):
+                    if symbol in self.entry_times:
+                        held_days = (timestamp - self.entry_times[symbol]).days
+                        if held_days > self.max_hold_days:
+                            position = self.positions[symbol]
+                            sym_prices = historical_data.get(symbol, {}).get("prices", [])
+                            current_price = sym_prices[i] if i < len(sym_prices) else position.entry_price
+                            sell_signal = TradeSignal(
+                                symbol=symbol,
+                                action="sell",
+                                quantity=position.quantity,
+                                price=current_price,
+                                reason=f"max_hold_{held_days}d",
+                                timestamp=timestamp,
+                            )
+                            self._process_signal(sell_signal, timestamp)
+                            # Re-sync after processing this exit
+                            self.strategy.current_positions = {
+                                s: p.quantity for s, p in self.positions.items()
+                            }
+
             # Update equity using the current bar's price (not a frozen final price).
             # Using the final-bar price for all bars is a lookahead bug: positions
             # entered above the terminal price produce permanently negative unrealized
@@ -817,7 +889,15 @@ class Backtester:
         final_timestamp = self.timestamps[-1] if self.timestamps else datetime.now()
         for symbol, position in list(self.positions.items()):
             sym_prices = historical_data.get(symbol, {}).get("prices", [])
-            final_price = sym_prices[-1] if sym_prices else position.entry_price
+            # Walk backward to find the last valid (non-NaN) price — yfinance
+            # can return today's incomplete bar with NaN OHLC, and using that
+            # as the liquidation price cascades NaN through all metrics.
+            final_price = position.entry_price  # fallback
+            if sym_prices:
+                for p in reversed(sym_prices):
+                    if p == p:  # NaN is the only value where x != x
+                        final_price = p
+                        break
             sell_qty = position.quantity
             proceeds = sell_qty * final_price
             pnl = proceeds - (sell_qty * position.entry_price)

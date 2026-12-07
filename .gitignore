@@ -32,3 +32,16 @@ build/
 
 # Session logs and audit data (runtime, not source)
 waldotrader_data/
+
+# Archived Syncthing sync-conflict copies of the above (same runtime-data
+# class, not source) — added 2026-07-31 alongside the sync-conflict dedup
+# tooling pass; see scripts/conflict_merge/README.md at the repo root.
+.archived-sync-conflicts/
+
+# Internal dispatch notes and agent plans: kept locally, never published
+# (T-TRADER-GITHUB-UNTRACK-PRIVATE-NOTES-1)
+sprint_cycles/
+.hermes/
+
+# Local agent instructions: kept on disk, never published (T-TRADER-GITHUB-SQUASH-1)
+CLAUDE.md

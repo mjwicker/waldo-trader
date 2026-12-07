@@ -8,6 +8,8 @@ Conservative defaults (Phase 2):
   Sweep crash rate:    last SWEEP_SUMMARY crash_count/runs >40% WARN, >70% FAIL
   Champion age:        mtime / last PROMOTE_OK >28d WARN, >60d FAIL
   Sync-conflict files: WARN
+  Unfinished research: scheduled_research JOB_START with no JOB_END in 12h WARN
+    (emitted under its own code, SOFT_JOB_UNFINISHED)
   ERROR/CRITICAL last 24h count: informational (elevates WARN if >=5)
 
 Exit codes:
@@ -56,6 +58,11 @@ CRASH_RATE_FAIL = 0.70
 CHAMPION_WARN_DAYS = 28
 CHAMPION_FAIL_DAYS = 60
 ERROR_COUNT_WARN_24H = 5
+# scheduled_research JOB_START with no job-level JOB_END/JOB_FAIL for the same
+# corr_id after this long: the run died without closing itself (SIGKILL, power
+# loss) or is hung. SIGTERM writes JOB_END status=interrupted, so a stop alone
+# does not trip this. A normal Sunday run takes about 12 minutes.
+RESEARCH_UNFINISHED_HOURS = 12
 # Open-position drawdown (broker-truth); WARN early, FAIL at strategy hard-stop default
 POSITION_DRAWDOWN_WARN_PCT = 6.0
 POSITION_DRAWDOWN_FAIL_PCT = 8.0
@@ -276,6 +283,50 @@ def check_champion_age(now: datetime, results_dir: Path, events: List[Dict[str, 
     return findings
 
 
+def check_unfinished_research_job(
+    events: List[Dict[str, Any]],
+    now: datetime,
+    *,
+    job: str = "scheduled_research",
+    max_hours: float = RESEARCH_UNFINISHED_HOURS,
+) -> List[Finding]:
+    """SOFT alarm: a job-level JOB_START with no job-level terminal event in max_hours.
+
+    Job-level means no ``phase`` key: scheduled_research also emits per-phase
+    JOB_END/JOB_FAIL events with the same corr_id, and those must not close the
+    job. Any job-level JOB_END (including status=interrupted) or JOB_FAIL closes it.
+    """
+    started: Dict[str, datetime] = {}
+    closed: set[str] = set()
+    for e in events:
+        if e.get("job") != job or e.get("phase") is not None:
+            continue
+        corr = e.get("corr_id")
+        if not corr:
+            continue
+        code = e.get("event_code")
+        if code == "JOB_START":
+            ts = _parse_ts(e.get("ts", ""))
+            if ts is not None:
+                started[corr] = ts
+        elif code in ("JOB_END", "JOB_FAIL"):
+            closed.add(corr)
+
+    findings: List[Finding] = []
+    for corr, ts in sorted(started.items(), key=lambda kv: kv[1]):
+        if corr in closed:
+            continue
+        age_h = _age(ts, now).total_seconds() / 3600.0
+        if age_h > max_hours:
+            findings.append(Finding(
+                "WARN", "SOFT_JOB_UNFINISHED",
+                f"{job} started {age_h:.1f}h ago (corr_id {corr}) with no JOB_END; "
+                f"the run died without closing or is hung",
+                {"corr_id": corr, "age_hours": round(age_h, 1), "limit_hours": max_hours},
+            ))
+    return findings
+
+
 def check_sync_conflicts(repo: Path = _REPO) -> List[Finding]:
     hits = []
     for base in (repo / "results", repo / "logs"):
@@ -453,6 +504,7 @@ def run_health_check(
     findings.extend(check_sweep_crash_rate(events))
     findings.extend(check_champion_age(now, results_dir, events))
     findings.extend(check_sync_conflicts(_REPO))
+    findings.extend(check_unfinished_research_job(events, now))
     findings.extend(check_recent_errors(events, now))
     if not skip_positions:
         pos = load_positions_for_health(positions)
@@ -472,7 +524,7 @@ def run_health_check(
             code = f.code if f.code in {
                 "CRON_MISSED", "SYNC_CONFLICT",
                 "SOFT_ZERO_SIGNAL_STREAK", "SOFT_HIGH_CRASH_RATE", "SOFT_STALE_CHAMPION",
-                "SOFT_POSITION_DRAWDOWN",
+                "SOFT_POSITION_DRAWDOWN", "SOFT_JOB_UNFINISHED",
             } else "CRON_MISSED"
             try:
                 # Always WARN severity so gate4 does not latch on the doctor's own report.

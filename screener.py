@@ -20,12 +20,13 @@ blackrock_universe.py) widens coverage further and skews fresher than
 Wikipedia's index tables, at the cost of not being tied to one named index.
 
 Intended to be run weekly (Sunday before research run):
-  30 17 * * 0  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && \\
+  30 17 * * 0  cd $WALDO_TRADER_DIR && \\
                venv/bin/python screener.py >> logs/screener_$(date +%%Y%%m%%d).log 2>&1
 """
 
 import json
 import logging
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -57,6 +58,24 @@ _CANDIDATES_OUT = _DATA_DIR / "stable_candidates.json"
 _CANDIDATES_FULL_OUT = _DATA_DIR / "stable_candidates_full.json"
 _CANDIDATES_CAPPED_OUT = _DATA_DIR / "stable_candidates_capped.json"
 _DATA_DIR.mkdir(exist_ok=True)
+
+def _archive_path(default: Path) -> Path:
+    """Resolve an archive output path, honoring WALDOTRADER_DATA_DIR.
+
+    The module-level *_OUT constants are bound at import time, before any
+    test fixture can set WALDOTRADER_DATA_DIR, so they always point at the
+    real waldotrader_data/. When the env var is set, redirect to the same
+    filename under that directory (same convention as
+    security.lifecycle.audit_data_dir). Resolved at call time so a later
+    env change is honored.
+    """
+    override = os.environ.get("WALDOTRADER_DATA_DIR")
+    if not override:
+        return default
+    out_dir = Path(override)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / default.name
+
 _CACHE_DIR.mkdir(exist_ok=True)
 
 # Wikipedia returns 403 Forbidden to requests with no User-Agent (robot policy,
@@ -84,6 +103,29 @@ _EXCLUDED_SYMBOLS: dict[str, str] = {
     # caught up yet. Plain "CWEN" (Class C, the surviving symbol) is unaffected
     # and stays in the universe normally.
     "CWEN-A": "delisted 2026-05-01 (Clearway Energy Class A->C conversion; use CWEN)",
+    # Chart Industries (GTLS) was acquired by Baker Hughes for cash. The merger
+    # closed 2026-07-16 and Chart asked the NYSE to delist GTLS that day
+    # (Chart 8-K, Item 3.01). No successor ticker: Chart is a private
+    # subsidiary. Yahoo answers every screener and trend quote with "symbol
+    # may be delisted". The row is still in blackrock_holdings.csv, so
+    # blackrock_universe.py skips this same set. Dropping the row does not
+    # promote the next holding into its place.
+    "GTLS": "delisted 2026-07-16 (Chart Industries cash acquisition by Baker Hughes; no successor ticker)",
+    # Taylor Morrison Home (TMHC): Yahoo reports a hard "No data found, symbol
+    # may be delisted" for this symbol, not a transient error. Evidence in the
+    # repo: the cron logs carry that exact error on every daily screener and
+    # trend run from 2026-09-27 through 2026-10-06 (ten straight days), and the
+    # last price row in data/TMHC_60d.csv is 2026-07-23 (close 72.45, open/high/
+    # low within 0.04 of it, volume 9.2M), after which the cache never updated.
+    # That pinned final-day print and the later hard failure fit a cash buyout
+    # that closed and delisted the name, the same shape as GTLS. The acquirer
+    # and close date are NOT confirmed from repo evidence (no network check
+    # made); the 2026-07-23 date is the last day Yahoo returned data. A
+    # one-day Yahoo outage would not repeat for ten days. If TMHC ever trades
+    # again under this symbol, remove this entry. No successor ticker.
+    # blackrock_universe.py unions this dict into its own skip set, so a
+    # BlackRock rebuild drops it too.
+    "TMHC": "no Yahoo data since 2026-07-23, 'symbol may be delisted' on every run 2026-09-27 to 2026-10-06 (corporate reason unconfirmed; no successor ticker)",
 }
 PRICE_PERIOD = "60d"
 RETURN_STD_THRESHOLD = 0.015   # 1.5% daily return std dev
@@ -193,7 +235,11 @@ def _fetch_blackrock_universe() -> list[dict[str, str]]:
         return []
     with cache_path.open() as fh:
         cache = json.load(fh)
-    return [{"symbol": sym, "sector": entry["sector"]} for sym, entry in cache.items()]
+    return [
+        {"symbol": sym, "sector": entry["sector"]}
+        for sym, entry in cache.items()
+        if sym not in _EXCLUDED_SYMBOLS
+    ]
 
 
 def load_or_refresh_members(*, force: bool = False) -> list[dict[str, str]]:
@@ -382,13 +428,13 @@ def run_screener(*, force_members: bool = False, no_cap: bool = False) -> None:
 
     # Archive both views unconditionally so a --no-cap run never loses the
     # capped list, and a normal run never loses the full pre-cap list.
-    with _CANDIDATES_FULL_OUT.open("w") as fh:
+    with _archive_path(_CANDIDATES_FULL_OUT).open("w") as fh:
         json.dump({"generated_at": generated_at, "stocks": scored}, fh, indent=2)
-    log.info("Wrote %s (%d, uncapped)", _CANDIDATES_FULL_OUT, len(scored))
+    log.info("Wrote %s (%d, uncapped)", _archive_path(_CANDIDATES_FULL_OUT), len(scored))
 
-    with _CANDIDATES_CAPPED_OUT.open("w") as fh:
+    with _archive_path(_CANDIDATES_CAPPED_OUT).open("w") as fh:
         json.dump({"generated_at": generated_at, "stocks": selected}, fh, indent=2)
-    log.info("Wrote %s (%d, capped)", _CANDIDATES_CAPPED_OUT, len(selected))
+    log.info("Wrote %s (%d, capped)", _archive_path(_CANDIDATES_CAPPED_OUT), len(selected))
 
     # Live file — the one load_screened_tickers()/research_loop.py actually reads.
     live = scored if no_cap else selected

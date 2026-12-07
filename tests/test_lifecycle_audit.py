@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import binascii
 import json
-from pathlib import Path
-
-import pytest
 
 from security.lifecycle import (
     get_audit_key,
@@ -45,6 +42,23 @@ def test_try_append_lifecycle_writes_chain(monkeypatch, tmp_path):
     assert rec["action"] == "STRATEGY_PROMOTED"
     key = get_audit_key(create_if_missing=False)
     valid, n, err = verify_audit_chain(log, key)
+    assert valid and n >= 1 and err is None
+
+
+def test_created_raw_key_with_newline_verifies(monkeypatch, tmp_path):
+    """0x0A inside a fresh 32-byte file key must survive re-read and still verify."""
+    monkeypatch.setenv("WALDOTRADER_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("WALDO_TRADER_AUDIT_KEY", raising=False)
+    forced = bytes([0x0A, 0xFF]) + b"K" * 30
+    assert len(forced) == 32
+    monkeypatch.setattr("security.lifecycle.secrets.token_bytes", lambda n: forced)
+
+    ok = try_append_lifecycle("STRATEGY_PROMOTED", {"version": "v-test"}, job="test")
+    assert ok is True
+    assert audit_key_path().read_bytes() == forced
+    key = get_audit_key(create_if_missing=False)
+    assert key == forced
+    valid, n, err = verify_audit_chain(audit_log_path(), key)
     assert valid and n >= 1 and err is None
 
 

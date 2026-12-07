@@ -1,8 +1,17 @@
-# WaldoTrader crontab additions — TR-5 (Dynamic index screener + trend finder)
-# Review and merge into the system crontab manually:
-#   crontab -e
-#
-# Weekly screener (Sunday 17:30 — 30 min before research run)
-30 17 * * 0    cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python screener.py >> logs/screener_$(date +\%Y\%m\%d).log 2>&1
-# Daily trend scan (weekdays 16:55 — 5 min after close executor)
-55 16 * * 1-5  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python trend_finder.py >> logs/trend_$(date +\%Y\%m\%d).log 2>&1
+# Example crontab entries for Waldo Trader (paper trading only). Example file, not an installed crontab.
+# Set WALDO_TRADER_DIR to your checkout and adapt the paths and times. The venv path assumes
+# `python3 -m venv venv && venv/bin/pip install -r requirements.txt` inside the checkout.
+# Times are the exchange-local schedule used in development (US Eastern market hours).
+# The weekly Sunday research run is installed as a systemd user timer instead (see SCHEDULED_SYSTEM.md).
+WALDO_TRADER_DIR=$HOME/waldo-trader
+
+# Weekly stability screener: Sunday 17:30 (big-3-index scan for mean-reversion candidates)
+30 17 * * 0 cd $WALDO_TRADER_DIR && venv/bin/python screener.py >> logs/screener_$(date +\%Y\%m\%d).log 2>&1
+
+# Paper executor phases on weekdays: open, mid-day, close (Alpaca paper account only)
+30 9 * * 1-5 cd $WALDO_TRADER_DIR && venv/bin/python live_executor.py --phase open >> logs/executor_$(date +\%Y\%m\%d).log 2>&1
+30 12 * * 1-5 cd $WALDO_TRADER_DIR && venv/bin/python live_executor.py --phase mid >> logs/executor_$(date +\%Y\%m\%d).log 2>&1
+50 16 * * 1-5 cd $WALDO_TRADER_DIR && venv/bin/python live_executor.py --phase close >> logs/executor_$(date +\%Y\%m\%d).log 2>&1
+
+# Daily trend finder: weekdays 16:55, 5 minutes after the close executor (momentum/growth candidate scan)
+55 16 * * 1-5 cd $WALDO_TRADER_DIR && venv/bin/python trend_finder.py >> logs/trend_$(date +\%Y\%m\%d).log 2>&1

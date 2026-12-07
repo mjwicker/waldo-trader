@@ -74,9 +74,12 @@ def get_audit_key(*, create_if_missing: bool = True) -> Optional[bytes]:
     if path.exists():
         try:
             raw = path.read_bytes()
-            # File may be raw 32 bytes or text hex/base64
-            if len(raw) == 32 and b"\n" not in raw[:32]:
-                # likely raw binary
+            # File may be raw 32 bytes or text hex/base64.
+            # Exactly 32 bytes is the raw key from secrets.token_bytes.
+            # 0x0A is valid key material, not a line ending. Decoding those
+            # bytes as text drops or reinterprets them and returns a different
+            # key than the one just used to sign the chain.
+            if len(raw) == 32:
                 return raw
             key = _parse_key_string(raw.decode("utf-8", errors="ignore"))
             if key and len(key) >= 16:

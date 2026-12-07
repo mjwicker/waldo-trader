@@ -24,20 +24,39 @@ _JOB = "alpaca_client"
 
 
 def _broker_error(op: str, exc: BaseException, *, event_code: str = "BROKER_API_ERROR") -> None:
-    """Log + emit structured event for a broker failure. Never raises."""
+    """Log + emit structured event for a broker failure. Never raises.
+
+    DNS / connection-refused / network-unreachable errors are classified as
+    BROKER_NETWORK_ERROR (severity WARNING, not ERROR) so Gate 4 does not
+    block new buys on transient infrastructure issues — the broker itself
+    was never reached, so there is no evidence of a broker problem.
+    """
     msg = f"Alpaca API call failed: {op}"
-    logger.error(msg, exc_info=True)
-    code = event_code
     name = type(exc).__name__
     text = str(exc).lower()
+    code = event_code
+    severity: str = "ERROR"
+
     if "timeout" in text or "timed out" in text:
         code = "BROKER_TIMEOUT"
     elif "auth" in text or "credential" in text or "unauthorized" in text or "401" in text:
         code = "BROKER_AUTH_FAIL"
+    elif any(kw in text or kw in name.lower() for kw in (
+        "dns", "resolve", "name or service not known",
+        "connection refused", "connection reset", "network is unreachable",
+        "no route to host", "temporary failure in name resolution",
+    )):
+        code = "BROKER_NETWORK_ERROR"
+        severity = "WARNING"
+
+    if severity == "WARNING":
+        logger.warning(msg)
+    else:
+        logger.error(msg, exc_info=True)
     emit_event(
         code,
         job=_JOB,
-        severity="ERROR",
+        severity=severity,
         message=f"{op}: {exc}"[:500],
         error_class=name,
         op=op,
@@ -218,24 +237,45 @@ class AlpacaPaperClient:
           ok=False  → API call failed; caller must treat as *unknown* state (not flat).
           ok=True   → call succeeded; empty list means the account is flat.
 
-        The existing get_positions() swallows errors and returns [] for backward
-        compatibility with callers that don't care about the distinction.
+        Retries up to 2 times with exponential backoff on transient network errors
+        (DNS, connection refused, timeout) before giving up.  Broker API errors
+        (auth failures, rate limits) are NOT retried — those need human intervention.
         """
         if not self.client:
             return (False, [])
-        try:
-            positions = self.client.get_all_positions()
-            return (True, [{
-                "symbol": p.symbol,
-                "qty": float(p.qty),
-                "market_value": float(p.market_value),
-                "avg_entry_price": float(p.avg_entry_price),
-                "unrealized_pl": float(p.unrealized_pl),
-            } for p in positions])
-        except Exception as e:
-            console.print(f"[red]Could not fetch positions: {e}[/red]")
-            _broker_error("try_get_positions", e)
-            return (False, [])
+
+        max_retries = 2
+        for attempt in range(max_retries + 1):
+            try:
+                positions = self.client.get_all_positions()
+                return (True, [{
+                    "symbol": p.symbol,
+                    "qty": float(p.qty),
+                    "market_value": float(p.market_value),
+                    "avg_entry_price": float(p.avg_entry_price),
+                    "unrealized_pl": float(p.unrealized_pl),
+                } for p in positions])
+            except Exception as e:
+                name = type(e).__name__
+                text = str(e).lower()
+                is_transient = any(kw in text or kw in name.lower() for kw in (
+                    "dns", "resolve", "name or service not known",
+                    "connection refused", "connection reset",
+                    "network is unreachable", "no route to host",
+                    "timeout", "timed out",
+                    "temporary failure in name resolution",
+                ))
+                if is_transient and attempt < max_retries:
+                    delay = 2 ** attempt  # 1s, 2s
+                    console.print(
+                        f"[yellow]Network error (attempt {attempt + 1}/{max_retries + 1}), "
+                        f"retrying in {delay}s: {e}[/yellow]"
+                    )
+                    time.sleep(delay)
+                    continue
+                console.print(f"[red]Could not fetch positions: {e}[/red]")
+                _broker_error("try_get_positions", e)
+                return (False, [])
 
     def get_position_qty(self, symbol: str) -> float:
         """Return current held quantity for symbol (0.0 if not held)."""

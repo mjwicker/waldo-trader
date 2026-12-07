@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import scheduled_research
@@ -278,3 +277,60 @@ def test_phase5_routes_meta_to_run_meta_not_run(tmp_path, monkeypatch):
     assert rl_phase["strategies"] == ["momentum", "mean_reversion", "meta"]
     detail_by_strategy = {d["strategy"]: d for d in rl_phase["details"]}
     assert detail_by_strategy["meta"]["status"] == "completed"
+
+
+def test_live_log_folder_rejects_magicmock_cycle_summary(monkeypatch):
+    """A MagicMock cycle body must not land in WaldoTrader/logs.
+
+    test_numba_warmup calls main() without redirecting LOGS_DIR. str() of
+    those doubles contains 'MagicMock'. Sunday runs do not.
+    """
+    live = scheduled_research._REPO / "logs"
+    monkeypatch.setattr(scheduled_research, "LOGS_DIR", live)
+    monkeypatch.setattr(scheduled_research, "log", lambda _message: None)
+    before = {p.name for p in live.glob("cycle_*.json")}
+
+    stringified = {
+        "cycle_id": "pytest_magicmock_guard",
+        "status": "success",
+        "phases": [
+            {
+                "phase": "state_reader",
+                "state_file": str(MagicMock(name="save_state_summary()")),
+            }
+        ],
+    }
+    raw_double = {
+        "cycle_id": "pytest_magicmock_obj_guard",
+        "status": "success",
+        "phases": [{"total_runs": MagicMock()}],
+    }
+    assert scheduled_research._write_cycle_summary(stringified) is None
+    assert scheduled_research._write_cycle_summary(raw_double) is None
+    assert scheduled_research._write_cycle_summary(stringified, failed=True) is None
+
+    after = {p.name for p in live.glob("cycle_*.json")}
+    assert after == before
+    for name in (
+        "cycle_pytest_magicmock_guard.json",
+        "cycle_pytest_magicmock_guard_FAILED.json",
+        "cycle_pytest_magicmock_obj_guard.json",
+    ):
+        assert not (live / name).exists()
+
+
+def test_redirected_logs_dir_still_writes_clean_cycle_summary(tmp_path, monkeypatch):
+    """Real cycle summaries keep their JSON file when LOGS_DIR is not the live folder."""
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    monkeypatch.setattr(scheduled_research, "LOGS_DIR", logs_dir)
+    summary = {
+        "cycle_id": "clean_sunday_shape",
+        "status": "success",
+        "phases": [{"phase": "state_reader", "status": "completed"}],
+    }
+    written = scheduled_research._write_cycle_summary(summary)
+    assert written == logs_dir / "cycle_clean_sunday_shape.json"
+    body = written.read_text()
+    assert "MagicMock" not in body
+    assert json.loads(body)["status"] == "success"

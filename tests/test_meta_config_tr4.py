@@ -54,6 +54,9 @@ def test_default_meta_config_has_c_and_sizing_knobs():
     assert meta["confidence_floor"] == 0.5
     assert meta["size_scale"] == 1.0
     assert "momentum" in meta and "mean_reversion" in meta
+    assert meta["use_family_cash_clips"] is True
+    assert meta["mr_cash_clip"] == 0.10
+    assert meta["mr_min_ticket_frac"] == 0.05
 
 
 def test_normalize_merges_and_coerces():

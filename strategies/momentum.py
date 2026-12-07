@@ -1,8 +1,17 @@
-from .base import BaseStrategy, TradeSignal
+from .base import (
+    BaseStrategy,
+    SeriesCache,
+    TradeSignal,
+    ewm_mean_array,
+    indexed_position,
+    rolling_mean_fresh,
+)
 from datetime import datetime
 from typing import List, Dict
 import logging
+import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 from trading_calendar import trading_days_since
 
 logger = logging.getLogger(__name__)
@@ -34,11 +43,19 @@ class MomentumStrategy(BaseStrategy):
       3. MA crossover    — fast MA crosses below slow MA. Always a full close.
     """
 
+    # Backtester.run() may hand this strategy PrefixView series (bar index plus
+    # a reference to the full series); MAs and cross-sectional scores are then
+    # computed once per symbol per parameter set and read at the current bar.
+    # Plain lists (live path, tests) fall back to the original per-call math.
+    supports_indexed_series = True
+
     def __init__(self, config: Dict):
         super().__init__("Momentum", config)
+        self._cache = SeriesCache()
         self.fast_ma = config.get("fast_ma", 50)
         self.slow_ma = config.get("slow_ma", 200)
         self.momentum_period = config.get("momentum_period", 20)
+        self.min_momentum_period = config.get("min_momentum_period", self.momentum_period)  # NEW: fall back to momentum_period
         self.min_momentum = config.get("min_momentum", 1.05)
         self.volume_sma_period = config.get("volume_sma_period", 20)
         self.atr_period = config.get("atr_period", 14)
@@ -101,6 +118,100 @@ class MomentumStrategy(BaseStrategy):
         if len(values) < length:
             return sum(values) / len(values)
         return float(pd.Series(values[-length:]).rolling(window=length).mean().iloc[-1])
+
+    # ------------------------------------------------------------------
+    # Indexed (cached) readers. Each returns what the matching per-call method
+    # returns for the window values[:idx+1], from an array built once per
+    # series. All arrays are causal: value[i] depends on bars 0..i only.
+    # ------------------------------------------------------------------
+
+    def _ema_at(self, values, length: int) -> float:
+        """_ema for a PrefixView (cached) or a plain list (per-call)."""
+        ctx = indexed_position(values)
+        if ctx is None:
+            return self._ema(values, length)
+        full, idx = ctx
+        if idx + 1 < length:
+            return full[idx]
+        ema = self._cache.get(
+            full, ("ema", length), lambda: ewm_mean_array(self._cache.array(full), length)
+        )
+        return float(ema[idx])
+
+    def _sma_at(self, values, length: int) -> float:
+        """_sma for a PrefixView (cached) or a plain list (per-call)."""
+        ctx = indexed_position(values)
+        if ctx is None:
+            return self._sma(values, length)
+        full, idx = ctx
+        if idx + 1 < length:
+            head = full[: idx + 1]
+            return sum(head) / len(head)
+        sma = self._cache.get(
+            full, ("sma", length), lambda: rolling_mean_fresh(self._cache.array(full), length)
+        )
+        return float(sma[idx])
+
+    def _xs_price_part(self, full: List[float]):
+        """Per-bar (valid, base) arrays for the price side of the XS score.
+
+        valid[i]: at least 21 bars and >= _XS_MIN_UPDAYS up-closes among the
+        last 5 daily changes. base[i]: ret_20d * W20 + ret_5d * W5, built in
+        the same operation order as _cross_sectional_score so results match
+        bit for bit.
+        """
+        arr = self._cache.array(full)
+        n = arr.shape[0]
+        valid = np.zeros(n, dtype=bool)
+        base = np.full(n, np.nan)
+        if n >= 21:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ret_20d = (arr[20:] / arr[:-20]) - 1.0
+                ret_5d = (arr[20:] / arr[15:-5]) - 1.0
+            up = np.zeros(n, dtype=np.int64)
+            up[1:] = arr[1:] > arr[:-1]
+            csum = np.cumsum(up)
+            # up-days among changes i-4..i
+            up5 = csum[20:] - csum[15:-5]
+            valid[20:] = up5 >= self._XS_MIN_UPDAYS
+            base[20:] = (ret_20d * self._XS_W_20D) + (ret_5d * self._XS_W_5D)
+        return valid, base
+
+    def _xs_volume_part(self, full: List[float]) -> np.ndarray:
+        """Per-bar vol_ratio array (0.0 where history is short or the 20-bar
+        average is not positive), summing the 20 prior volumes left to right
+        like the per-call path's builtin sum()."""
+        vols = self._cache.array(full)
+        n = vols.shape[0]
+        ratio = np.zeros(n)
+        if n >= 21:
+            windows = sliding_window_view(vols, 20)[: n - 20]
+            total = np.zeros(n - 20)
+            for col in range(20):
+                total = total + windows[:, col]
+            avg = total / 20
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio[20:] = np.where(avg > 0, vols[20:] / avg, 0.0)
+        return ratio
+
+    def _cross_sectional_score_at(self, prices, volumes) -> float | None:
+        """Cached twin of _cross_sectional_score; falls back to it for plain lists."""
+        pctx = indexed_position(prices)
+        vctx = indexed_position(volumes) if volumes else None
+        if pctx is None or (volumes and vctx is None):
+            return self._cross_sectional_score(prices, volumes)
+        full, idx = pctx
+        if idx + 1 < 21:
+            return None
+        valid, base = self._cache.get(full, "xs_price", lambda: self._xs_price_part(full))
+        if not valid[idx]:
+            return None
+        vol_ratio = 0.0
+        if vctx is not None and vctx[1] + 1 >= 21:
+            vfull, vidx = vctx
+            ratio = self._cache.get(vfull, "xs_vol", lambda: self._xs_volume_part(vfull))
+            vol_ratio = float(ratio[vidx])
+        return float(base[idx]) + (vol_ratio * self._XS_W_VOL)
 
     def _atr(self, prices: List[float], length: int) -> float:
         """Compute ATR (simplified: uses daily range % of close as proxy).
@@ -213,7 +324,7 @@ class MomentumStrategy(BaseStrategy):
             prices = data.get("prices")
             if not prices:
                 continue
-            score = self._cross_sectional_score(prices, data.get("volumes"))
+            score = self._cross_sectional_score_at(prices, data.get("volumes"))
             if score is not None:
                 scored.append((symbol, score))
         scored.sort(key=lambda pair: pair[1], reverse=True)
@@ -241,13 +352,13 @@ class MomentumStrategy(BaseStrategy):
                 current_volume = volumes[-1] if volumes else 1.0
                 bar_time = data.get("bar_time", datetime.now())
 
-                fast = self._ema(prices, self.fast_ma)
-                slow = self._sma(prices, self.slow_ma)
-                vol_sma = self._sma(volumes, self.volume_sma_period) if volumes else 1.0
+                fast = self._ema_at(prices, self.fast_ma)
+                slow = self._sma_at(prices, self.slow_ma)
+                vol_sma = self._sma_at(volumes, self.volume_sma_period) if volumes else 1.0
 
                 volume_confirmed = current_volume > vol_sma
 
-                recent_low = min(prices[-self.momentum_period:])
+                recent_low = min(prices[-self.min_momentum_period:])
                 position = self.get_position(symbol)
 
                 # Check if in cooldown period after recent exit (use trading-day-aware delta)

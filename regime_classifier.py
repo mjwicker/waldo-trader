@@ -37,6 +37,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
+from numpy.typing import NDArray
 
 # ── constants ──────────────────────────────────────────────────────────────
 
@@ -104,6 +106,93 @@ def _hurst_exponent(prices: List[float]) -> float | None:
     log_rs = np.log(rs_values)
     slope, _ = np.polyfit(log_lags, log_rs, 1)
     return float(slope)
+
+
+def _hurst_lags(n: int) -> List[int]:
+    """The R/S window sizes _hurst_exponent walks for an n-bar window (10, 16, 25, 38 at n=120)."""
+    lags: List[int] = []
+    window = HURST_MIN_WINDOW
+    while window <= min(HURST_MAX_WINDOW, n // 2):
+        lags.append(window)
+        window = int(window * 1.5) + 1
+    return lags
+
+
+def rolling_window_metrics(
+    prices: "NDArray[np.float64] | List[float]", window: int
+) -> Tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """
+    Hurst exponent and lag-1 return autocorrelation for every full ``window``-bar
+    window of a price series, computed in one pass per symbol.
+
+    Entry i of each output is the value _hurst_exponent / _return_autocorr would
+    return for prices[i - window + 1 : i + 1]; the same R/S formula and the same
+    least-squares slope, evaluated over sliding windows instead of one window per
+    call.  Entries are NaN where no full window exists (the first window - 1
+    bars) and wherever the vectorized form cannot reproduce the reference
+    (a flat chunk with zero std leaves a lag without R/S values, a zero-variance
+    window, a non-finite price).  Callers treat NaN as "call the reference
+    function", so the per-window functions stay the single source of truth for
+    every edge case.
+
+    Floating-point summation order differs from the reference, so values agree
+    to roughly 1e-15, not bit-for-bit.
+    """
+    p = np.asarray(prices, dtype=float)
+    n = p.shape[0]
+    hurst = np.full(n, np.nan)
+    autocorr = np.full(n, np.nan)
+    if window < MIN_BARS or n < window:
+        return hurst, autocorr
+
+    n_win = n - window + 1
+    starts = np.arange(n_win)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_p = np.log(p)
+
+        # --- Hurst ---
+        lags = _hurst_lags(window)
+        if len(lags) >= 2:
+            mean_rs = np.empty((n_win, len(lags)))
+            count_ok = np.ones(n_win, dtype=bool)
+            for j, w in enumerate(lags):
+                chunks = sliding_window_view(log_p, w)  # row i = log_p[i : i + w]
+                dev = np.cumsum(chunks - chunks.mean(axis=1, keepdims=True), axis=1)
+                r = dev.max(axis=1) - dev.min(axis=1)
+                s = chunks.std(axis=1, ddof=1)
+                rs = np.where(s > 0, r / s, np.nan)
+                # window t uses the non-overlapping chunks starting at t, t+w, ...
+                idx = starts[:, None] + w * np.arange(window // w)[None, :]
+                vals = rs[idx]
+                valid = np.isfinite(vals)
+                cnt = valid.sum(axis=1)
+                count_ok &= cnt > 0
+                mean_rs[:, j] = np.where(valid, vals, 0.0).sum(axis=1) / np.maximum(cnt, 1)
+            x = np.log(np.array(lags, dtype=float))
+            xc = x - x.mean()
+            y = np.log(mean_rs)
+            slope = ((y - y.mean(axis=1, keepdims=True)) * xc).sum(axis=1) / (xc * xc).sum()
+            slope = np.where(count_ok & np.isfinite(slope), slope, np.nan)
+            hurst[window - 1 :] = slope
+
+        # --- lag-1 autocorrelation of log returns ---
+        lr = np.diff(log_p)
+        a = sliding_window_view(lr[1:], window - 2)   # x_t = r[t+1 .. t+window-2]
+        b = sliding_window_view(lr[:-1], window - 2)  # y_t = r[t   .. t+window-3]
+        ac = _row_pearson(a, b)
+        autocorr[window - 1 :] = np.where(np.isfinite(ac), ac, np.nan)
+
+    return hurst, autocorr
+
+
+def _row_pearson(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Pearson correlation of each row of a with the same row of b."""
+    ac = a - a.mean(axis=1, keepdims=True)
+    bc = b - b.mean(axis=1, keepdims=True)
+    num = (ac * bc).sum(axis=1)
+    den = np.sqrt((ac * ac).sum(axis=1) * (bc * bc).sum(axis=1))
+    return num / den
 
 
 # ── ADX ───────────────────────────────────────────────────────────────────
@@ -459,6 +548,9 @@ def classify_regime_with_confidence(
     highs: List[float] | None = None,
     lows: List[float] | None = None,
     index_vote: Optional[str] = None,
+    *,
+    hurst: Optional[float] = None,
+    autocorr: Optional[float] = None,
 ) -> Tuple[str, float]:
     """
     Classify regime and return a confidence score in [0.5, 1.0].
@@ -472,6 +564,10 @@ def classify_regime_with_confidence(
     Parameters
     ----------
     prices, highs, lows, index_vote — same as classify_regime().
+    hurst, autocorr — optional precomputed values for exactly this ``prices``
+        window (from rolling_window_metrics()).  None means compute with the
+        per-window reference functions, which is what every caller except the
+        meta backtest does.
 
     Returns
     -------
@@ -486,7 +582,7 @@ def classify_regime_with_confidence(
     total_votes = 0
 
     # --- Vote 1: Hurst exponent ---
-    h = _hurst_exponent(prices)
+    h = hurst if hurst is not None else _hurst_exponent(prices)
     if h is not None:
         total_votes += 1
         if h > HURST_TREND_THRESHOLD:
@@ -510,7 +606,7 @@ def classify_regime_with_confidence(
                 ranging_votes += 1
 
     # --- Vote 3: Return autocorrelation ---
-    ac = _return_autocorr(prices)
+    ac = autocorr if autocorr is not None else _return_autocorr(prices)
     if ac is not None:
         total_votes += 1
         if ac > 0:

@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Waldo Trader control draft</title>
+<style>
+  :root {
+    --ink: #1c1915;
+    --muted: #5c564c;
+    --paper: #f3efe4;
+    --card: #fffdf8;
+    --line: #d9d0c0;
+    --green: #1f6b45;
+    --green-bg: #e5f2ea;
+    --amber: #8a5a12;
+    --amber-bg: #f8ecd4;
+    --red: #8d2b2b;
+    --red-bg: #f8e4e2;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 16px/1.45 "Segoe UI", system-ui, sans-serif;
+  }
+  header, main, footer { max-width: 1100px; margin: 0 auto; padding: 20px; }
+  header { padding-bottom: 0; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; letter-spacing: 0.01em; }
+  h2 { font-size: 0.78rem; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 10px; color: var(--muted); }
+  .sub { color: var(--muted); margin: 0; }
+  .banner {
+    margin-top: 14px;
+    padding: 12px 14px;
+    background: var(--red-bg);
+    border: 1px solid #e2b8b4;
+    border-radius: 8px;
+  }
+  .banner strong { color: var(--red); }
+  .layout { display: grid; grid-template-columns: 1.3fr 0.9fr; gap: 16px; }
+  @media (max-width: 800px) { .layout { grid-template-columns: 1fr; } }
+  section {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  button {
+    font: inherit;
+    border: 1px solid var(--line);
+    background: #fff;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  button[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  button.act { border-radius: 8px; display: block; width: 100%; text-align: left; margin: 0 0 8px; padding: 10px 12px; }
+  button.act small { display: block; color: var(--muted); font-size: 0.82rem; }
+  button.act:focus-visible, button:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 0.75rem; letter-spacing: 0.06em; text-transform: uppercase; }
+  .tag {
+    display: inline-block;
+    font-size: 0.72rem;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: var(--amber-bg);
+    color: var(--amber);
+  }
+  .tag.ok { background: var(--green-bg); color: var(--green); }
+  .tag.no { background: var(--red-bg); color: var(--red); }
+  .sample {
+    font-size: 0.78rem;
+    color: var(--amber);
+    margin: 0 0 8px;
+  }
+  #receipt {
+    min-height: 4.5rem;
+    background: #f7f4ec;
+    border-radius: 8px;
+    padding: 10px;
+    font-family: ui-monospace, "Cascadia Code", monospace;
+    font-size: 0.82rem;
+    white-space: pre-wrap;
+  }
+  footer { color: var(--muted); font-size: 0.85rem; }
+  .wide { margin-top: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Waldo Trader control draft</h1>
+  <p class="sub">A page to look at the API, the reports, and the manual controls. Proposed 2026-10-05. Nothing on this page is wired.</p>
+  <div class="banner">
+    <strong>Paper only.</strong>
+    This file does not connect to Alpaca, does not read your keys, and does not send an order.
+    The numbers below are samples. Live orders stay off until you flip that row yourself.
+    Waldo is not a broker, and this is not financial advice.
+  </div>
+</header>
+<main>
+  <div class="layout">
+    <section>
+      <h2>Reports</h2>
+      <p class="sample">Sample figures, so the layout can be judged. Not your account.</p>
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" aria-pressed="true" data-report="account">Account</button>
+        <button type="button" role="tab" aria-pressed="false" data-report="books">Dual book</button>
+        <button type="button" role="tab" aria-pressed="false" data-report="champs">Champions</button>
+        <button type="button" role="tab" aria-pressed="false" data-report="health">Health</button>
+        <button type="button" role="tab" aria-pressed="false" data-report="research">Research</button>
+      </div>
+      <div id="report"></div>
+    </section>
+    <section>
+      <h2>Manual controls</h2>
+      <p class="sample">Each switch shows the call it would make later. None of them run.</p>
+      <button type="button" class="act" data-call="state_reader.generate_state_summary()">
+        Refresh paper state
+        <small>Read only. Account, cash, positions, last 7 days of logs.</small>
+      </button>
+      <button type="button" class="act" data-call="python scripts/health_check.py --json">
+        Run the health doctor
+        <small>Heartbeats, sweep crashes, champion age. Read only.</small>
+      </button>
+      <button type="button" class="act" data-call="manual_trade.py status --book all --no-broker">
+        Show algo book and manual book
+        <small>State file only. Skips the broker fetch.</small>
+      </button>
+      <button type="button" class="act" data-call="manual_trade.py hold SYMBOL --dry-run --reason &quot;...&quot;">
+        Hold a symbol (conviction)
+        <small>Would set no_auto_exit so the algo does not sell it. Dry-run first.</small>
+      </button>
+      <button type="button" class="act" data-call="manual_trade.py release SYMBOL --dry-run">
+        Release a hold
+        <small>Would let the algo manage that symbol again.</small>
+      </button>
+      <button type="button" class="act" data-call="manual_trade.py buy SYMBOL QTY --tag discretionary --dry-run">
+        Paper buy into the manual book
+        <small>Tags: discretionary, conviction_hold, algo_override. Dry-run is the default on this page.</small>
+      </button>
+      <button type="button" class="act" data-call="manual_trade.py sell SYMBOL QTY --tag discretionary --dry-run">
+        Paper sell from the manual book
+        <small>Qty can be a number or ALL. Still paper. Still not wired here.</small>
+      </button>
+      <button type="button" class="act" data-call="(not built) kill-switch">
+        Kill switch
+        <small>Proposed only. Stops new orders. This page cannot place one, so it cannot stop one.</small>
+      </button>
+      <div id="receipt">Pick a control. The receipt names the later call and then does nothing.</div>
+    </section>
+  </div>
+
+  <section class="wide">
+    <h2>API as it exists today</h2>
+    <table>
+      <thead>
+        <tr><th>Surface</th><th>What you can look at</th><th>Orders</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>broker_mcp</td>
+          <td>get_account_info, get_positions, get_portfolio_history, is_market_open</td>
+          <td><span class="tag no">submit_market_order exists for Alpaca paper. This page does not call it.</span></td>
+        </tr>
+        <tr>
+          <td>state_reader.py</td>
+          <td>generate_state_summary: broker snapshot plus 7 days of Python logs</td>
+          <td><span class="tag ok">read</span></td>
+        </tr>
+        <tr>
+          <td>trading/agent_interface.py</td>
+          <td>portfolio summary, performance by hold length, recent trades</td>
+          <td><span class="tag ok">trade log only</span></td>
+        </tr>
+        <tr>
+          <td>manual_trade.py</td>
+          <td>status, hold, release, buy, sell. Manual book cap is 25% unless config says otherwise.</td>
+          <td><span class="tag">paper, and assert_paper_only</span></td>
+        </tr>
+        <tr>
+          <td>paper_app.py</td>
+          <td>Windows paper console. status and disclaimer. Refuses --live.</td>
+          <td><span class="tag ok">cannot send</span></td>
+        </tr>
+        <tr>
+          <td>scripts/health_check.py</td>
+          <td>executor heartbeat, research heartbeat, zero-signal streak, sweep crashes, champion age</td>
+          <td><span class="tag ok">read</span></td>
+        </tr>
+        <tr>
+          <td>champions</td>
+          <td>Momentum.x.y, MeanReversion.x.y, Meta.x.y. Generation x is the scoring contract. y is the saved knob serial.</td>
+          <td><span class="tag ok">files</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+<footer>
+  Draft file: WaldoTrader/docs/trader-api-control-surface.html.
+  T-TRADER-API-DESIGN-1. TR-LIVE-IMPL-1 stays closed.
+  Paul reviews any live-money offer before it is shown to anyone.
+</footer>
+<script>
+const reports = {
+  account: `
+    <p class="sample">Sample. Would come from state_reader.generate_state_summary().</p>
+    <table>
+      <tr><th>Field</th><th>Sample</th></tr>
+      <tr><td>Mode</td><td>paper</td></tr>
+      <tr><td>Portfolio value</td><td>$10,000.00</td></tr>
+      <tr><td>Cash</td><td>$10,000.00</td></tr>
+      <tr><td>Buying power</td><td>$10,000.00</td></tr>
+      <tr><td>Open positions</td><td>none</td></tr>
+      <tr><td>Broker path</td><td>not connected on this page</td></tr>
+    </table>`,
+  books: `
+    <p class="sample">Sample. Would come from manual_trade.py status.</p>
+    <table>
+      <tr><th>Book</th><th>Symbol</th><th>Qty</th><th>Tag</th><th>Algo may exit</th></tr>
+      <tr><td>manual</td><td>SAMPLE</td><td>10</td><td>conviction_hold</td><td>no</td></tr>
+      <tr><td>algo</td><td>DEMO</td><td>4</td><td>momentum</td><td>yes</td></tr>
+    </table>`,
+  champs: `
+    <p class="sample">Sample ids, so the columns are visible. Not the files on disk.</p>
+    <table>
+      <tr><th>Id</th><th>Generation</th><th>Composite</th><th>Note</th></tr>
+      <tr><td>Momentum.1.1</td><td>1</td><td>1.00</td><td>sample</td></tr>
+      <tr><td>MeanReversion.1.1</td><td>1</td><td>1.00</td><td>sample</td></tr>
+      <tr><td>Meta.2.1</td><td>2</td><td>1.00</td><td>sample, split-cash contract</td></tr>
+    </table>`,
+  health: `
+    <p class="sample">Sample lamps. Would come from scripts/health_check.py --json.</p>
+    <table>
+      <tr><th>Check</th><th>Sample</th></tr>
+      <tr><td>Executor heartbeat</td><td><span class="tag ok">ok</span></td></tr>
+      <tr><td>Research heartbeat</td><td><span class="tag">warn</span></td></tr>
+      <tr><td>Sweep crash rate</td><td><span class="tag ok">ok</span></td></tr>
+      <tr><td>Champion age</td><td><span class="tag ok">ok</span></td></tr>
+    </table>`,
+  research: `
+    <p class="sample">The real sweep is fixed at 16 iterations (1 preserve, 5 explore, 10 exploit). These scores are not.</p>
+    <table>
+      <tr><th>Family</th><th>Progress</th><th>Best Sharpe</th></tr>
+      <tr><td>mean_reversion</td><td>16 / 16</td><td>0.00 sample</td></tr>
+      <tr><td>momentum</td><td>not started</td><td></td></tr>
+      <tr><td>meta</td><td>not in the default pair</td><td>runs when the token is meta</td></tr>
+    </table>`
+};
+
+const reportEl = document.getElementById("report");
+const receipt = document.getElementById("receipt");
+
+function show(name) {
+  reportEl.innerHTML = reports[name];
+  document.querySelectorAll("[data-report]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.report === name ? "true" : "false");
+  });
+}
+
+document.querySelectorAll("[data-report]").forEach((btn) => {
+  btn.addEventListener("click", () => show(btn.dataset.report));
+});
+
+document.querySelectorAll("[data-call]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    receipt.textContent = "Not sent.\nLater call: " + btn.dataset.call;
+  });
+});
+
+show("account");
+</script>
+</body>
+</html>

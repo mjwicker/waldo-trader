@@ -14,9 +14,9 @@ log the intended signals for performance/position monitoring (heartbeat continue
 but skip actual order submission. Use --force to override on holidays if needed.
 
 Intended to be scheduled ~3x on weekdays via crontab (update your crontab; no auto-install yet like research):
-  30 9 * * 1-5  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python live_executor.py --phase open
-  30 12 * * 1-5 cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python live_executor.py --phase mid
-  50 16 * * 1-5 cd /home/michaelwicker/Documents/Waldo/WaldoTrader && venv/bin/python live_executor.py --phase close
+  30 9 * * 1-5  cd $WALDO_TRADER_DIR && venv/bin/python live_executor.py --phase open
+  30 12 * * 1-5 cd $WALDO_TRADER_DIR && venv/bin/python live_executor.py --phase mid
+  50 16 * * 1-5 cd $WALDO_TRADER_DIR && venv/bin/python live_executor.py --phase close
   # Holidays: signals for monitoring are still computed and logged (see holiday handling below)
 
 The daily_deploy_rate and strategy cooldowns (e.g. exit_cooldown_days) still govern
@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import faulthandler
 import json
+import math
 import subprocess
 import sys
 from datetime import datetime
@@ -73,6 +74,8 @@ from strategies.meta_config import (
     meta_config_from_champion,
     normalize_meta_config,
 )
+from strategies.champion_generation import format_champion_ref
+from strategies.meta_sizing import attach_portfolio, mark_to_market_equity
 from strategies.momentum import MomentumStrategy
 from trading_calendar import is_trading_day
 
@@ -134,6 +137,24 @@ def pdt_gate_blocks_sell(account: dict) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 # Champion loading
 # ---------------------------------------------------------------------------
+
+def format_champion_sharpe(sharpe: object) -> str:
+    """Render champion Sharpe for logs. None/non-finite is not printed as 0.0."""
+    if sharpe is None or isinstance(sharpe, bool):
+        return "insufficient_data"
+    if isinstance(sharpe, (int, float)):
+        s = float(sharpe)
+    elif isinstance(sharpe, str):
+        try:
+            s = float(sharpe)
+        except ValueError:
+            return "insufficient_data"
+    else:
+        return "insufficient_data"
+    if not math.isfinite(s):
+        return "insufficient_data"
+    return f"{s:.3f}"
+
 
 def load_champion() -> dict | None:
     """Return champion dict from current_champion.json, or None if missing/invalid."""
@@ -533,13 +554,19 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
     champ_score   = champion.get("composite_score", 0)
     use_meta      = champion_uses_meta(champion)
 
-    print(f"Champion: {strategy_name}  score={champ_score:.4f}  sharpe={champ_sharpe:.3f}")
+    print(
+        f"Champion: {format_champion_ref(champion, strategy_name)}  "
+        f"score={champ_score:.4f}  "
+        f"sharpe={format_champion_sharpe(champ_sharpe)}"
+    )
     if use_meta:
         _mc = champion.get("meta_config") or {}
         print(
             f"  Mode: META (C·σ={_mc.get('deviation_sigma_mult', 2.0)}, "
             f"confidence_floor={_mc.get('confidence_floor', 0.5)}, "
-            f"size_scale={_mc.get('size_scale', 1.0)})"
+            f"size_scale={_mc.get('size_scale', 1.0)}, "
+            f"mr_clip={_mc.get('mr_cash_clip', 0.10)}, "
+            f"mr_ticket={_mc.get('mr_min_ticket_frac', 0.05)})"
         )
     print(f"Params:   {params}\n")
 
@@ -705,12 +732,29 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
                 phase=args.phase,
                 corr_id=ctx.corr_id,
             )
-        champ_signals: list = (
-            champ_strategy.generate_signals(
-                dataframe_to_strategy_format(champ_data, entry_prices=avg_entry)
-            )
+        champ_fmt = (
+            dataframe_to_strategy_format(champ_data, entry_prices=avg_entry)
             if champ_data
-            else []
+            else {}
+        )
+        if champ_fmt:
+            _eq = None
+            if not args.dry_run:
+                try:
+                    _eq = float(
+                        account.get("equity")
+                        or account.get("portfolio_value")
+                        or 0.0
+                    )
+                except (TypeError, ValueError, NameError):
+                    _eq = None
+            if not _eq:
+                _eq = mark_to_market_equity(
+                    settled_cash, current_positions, champ_fmt
+                )
+            champ_fmt = attach_portfolio(champ_fmt, settled_cash, _eq)
+        champ_signals: list = (
+            champ_strategy.generate_signals(champ_fmt) if champ_fmt else []
         )
         if champ_signals:
             n_buy = sum(1 for s in champ_signals if s.action == "buy")
@@ -1077,16 +1121,40 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         f"deployable=${deployable:,.2f} across {n_buy} buy signal(s)"
     )
 
-    if n_buy == 0:
-        pass
-    elif not pm.can_trade(working_cash, portfolio_value):
+    pre_sized = [
+        s for s in buy_signals
+        if getattr(s, "qty_is_shares", False) and float(s.quantity or 0) > 0
+    ]
+    leftover_buys = [s for s in buy_signals if s not in pre_sized]
+
+    if pre_sized:
         print(
-            f"[SKIP] Deployable ${deployable:,.2f} below min trade — no new buys."
+            f"  Family-clip buys: {len(pre_sized)} pre-sized share lots "
+            f"(MR 5% ticket / n=1; momentum may spend the cash floor)"
         )
-        for sig in buy_signals:
+        for sig in pre_sized:
+            qty = float(sig.quantity)
+            price = float(sig.price or 0)
+            notional = qty * price
+            if price <= 0 or notional <= 0:
+                orders_skipped.append((sig.symbol, "qty too small / cash floor"))
+                continue
+            if notional > working_cash + 1e-9:
+                orders_skipped.append((sig.symbol, "insufficient cash after prior fills"))
+                continue
+            if _submit(sig, qty, held_at_submit=None):
+                working_cash = max(0.0, working_cash - notional)
+
+    if leftover_buys and not pm.can_trade(working_cash, portfolio_value):
+        print(
+            f"[SKIP] Deployable ${deployable:,.2f} below min trade — no new leftover buys."
+        )
+        for sig in leftover_buys:
             orders_skipped.append((sig.symbol, "cash floor / min trade"))
-    else:
-        dollars_each = deployable / n_buy
+    elif leftover_buys:
+        n_left = len(leftover_buys)
+        deployable = pm.deployable_cash(working_cash, portfolio_value)
+        dollars_each = deployable / n_left
         max_frac = float(
             pm.config["global_rules"].get("max_buy_fraction_of_deployable", 1.0)
         )
@@ -1094,9 +1162,8 @@ def _run_executor(args: argparse.Namespace, ctx) -> int:
         if max_frac > 0:
             dollars_each = min(dollars_each, deployable * max_frac)
         print(f"  Equal-split budget: ${dollars_each:,.2f} per buy signal")
-        for sig in buy_signals:
+        for sig in leftover_buys:
             fractionable = client.is_fractionable(sig.symbol) if client else True
-            # Still respect live cash floor on remaining working_cash
             room = pm.deployable_cash(working_cash, portfolio_value)
             spend = min(dollars_each, room)
             qty = pm.shares_for_dollars(spend, float(sig.price or 0), fractionable)

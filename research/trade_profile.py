@@ -10,10 +10,31 @@ Hold lengths use FIFO lot matching when entry↔exit links are absent.
 
 from __future__ import annotations
 
+import json
+import logging
+import math
 import statistics
 from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+_logger = logging.getLogger("waldotrader.trade_profile")
+
+# TR-RELIABILITY-CV-1 skip-gate. Same small-sample family as prepare.py's
+# Sharpe floor: _MIN_SHARPE_NONZERO = 10. Windowed PF uses 10 non-empty
+# finite-PF bins (1-2 bins must not bonus or discount). The daily-obs
+# floor of 30 would make quarterly 5y books (~20 bins) always skip.
+# Near-zero stdev is a numerical floor, not a performance filter: identical
+# window PFs make mean/stdev explode. Hand-picked; not a scorer search.
+_MIN_SNR_WINDOWS = 10
+_MIN_PF_STDEV = 1e-6
+
+_SKIP_NO_TRADES = "no_trades"
+_SKIP_NO_FINITE_PF = "no_finite_window_pf"
+_SKIP_TOO_FEW = "too_few_windows"
+_SKIP_NEAR_ZERO_STDEV = "near_zero_stdev"
+_SKIP_BAD_PATH = "unreadable_backtest_json"
 
 
 def _parse_ts(ts: Any) -> Optional[datetime]:
@@ -340,3 +361,161 @@ def compare_cost_stress(
         "cost_prefers_lower_trade": prefers_lower,
         "note": note,
     }
+
+
+def _normalize_snr_grain(grain: str) -> str:
+    g = (grain or "").strip().lower()
+    if g in ("month", "monthly"):
+        return "monthly"
+    if g in ("quarter", "quarterly"):
+        return "quarterly"
+    raise ValueError(f"unsupported SNR grain {grain!r}")
+
+
+def _window_key(ts: datetime, grain: str) -> Tuple[int, int]:
+    if grain == "monthly":
+        return (ts.year, ts.month)
+    return (ts.year, (ts.month - 1) // 3 + 1)
+
+
+def _window_profit_factor(pnls: Sequence[float]) -> Optional[float]:
+    """Finite PF for one window. None when empty, all-zero, or zero-loss (+inf)."""
+    wins = 0.0
+    losses = 0.0
+    for p in pnls:
+        if p > 0:
+            wins += p
+        else:
+            losses += abs(p)
+    if losses > 0.0:
+        pf = wins / losses
+        if math.isfinite(pf):
+            return float(pf)
+        return None
+    # wins>0 and losses==0 is +inf; both zero is empty. Skip both.
+    return None
+
+
+def _snr_skip(grain: str, reason: str, n_windows: int = 0) -> Dict[str, Any]:
+    return {
+        "grain": grain,
+        "snr": None,
+        "mean_pf": None,
+        "stdev_pf": None,
+        "n_windows": n_windows,
+        "skipped": True,
+        "skip_reason": reason,
+    }
+
+
+def windowed_profit_factors(
+    trades: Optional[Sequence[Dict[str, Any]]],
+    grain: str = "month",
+) -> List[float]:
+    """Finite profit-factor per non-empty window.
+
+    Empty calendar bins are omitted (not filled with 0). A window with only
+    winning trades (PF +inf) is omitted so it cannot explode the SNR mean.
+    """
+    grain_n = _normalize_snr_grain(grain)
+    grouped: Dict[Tuple[int, int], List[float]] = defaultdict(list)
+    for t in trades or []:
+        ts = _parse_ts(t.get("timestamp"))
+        if ts is None:
+            continue
+        grouped[_window_key(ts, grain_n)].append(_trade_pnl(t))
+    pfs: List[float] = []
+    for pnls in grouped.values():
+        pf = _window_profit_factor(pnls)
+        if pf is not None:
+            pfs.append(pf)
+    return pfs
+
+
+def compute_windowed_pf_snr(
+    trades: Optional[Sequence[Dict[str, Any]]],
+    grain: str = "month",
+) -> Dict[str, Any]:
+    """Windowed profit-factor signal-to-noise: mean(PF) / stdev(PF).
+
+    Skip (snr=None, no bonus, no discount) when there are fewer than
+    ``_MIN_SNR_WINDOWS`` finite non-empty windows, or when stdev is near
+    zero. Does not resurrect ``trade_rate / sigma(profit)``.
+    """
+    grain_n = _normalize_snr_grain(grain)
+    trades_list: List[Dict[str, Any]] = list(trades or [])
+    if not trades_list:
+        return _snr_skip(grain_n, _SKIP_NO_TRADES, 0)
+
+    pfs = windowed_profit_factors(trades_list, grain_n)
+    n = len(pfs)
+    if n == 0:
+        return _snr_skip(grain_n, _SKIP_NO_FINITE_PF, 0)
+    if n < _MIN_SNR_WINDOWS:
+        return _snr_skip(grain_n, _SKIP_TOO_FEW, n)
+    try:
+        mean_pf = float(statistics.mean(pfs))
+        stdev_pf = float(statistics.stdev(pfs))
+    except statistics.StatisticsError:
+        return _snr_skip(grain_n, _SKIP_TOO_FEW, n)
+    if not math.isfinite(mean_pf) or not math.isfinite(stdev_pf):
+        return _snr_skip(grain_n, _SKIP_NEAR_ZERO_STDEV, n)
+    if stdev_pf < _MIN_PF_STDEV:
+        return _snr_skip(grain_n, _SKIP_NEAR_ZERO_STDEV, n)
+    snr = mean_pf / stdev_pf
+    if not math.isfinite(snr):
+        return _snr_skip(grain_n, _SKIP_NEAR_ZERO_STDEV, n)
+    return {
+        "grain": grain_n,
+        "snr": float(snr),
+        "mean_pf": float(mean_pf),
+        "stdev_pf": float(stdev_pf),
+        "n_windows": n,
+        "skipped": False,
+        "skip_reason": None,
+    }
+
+
+def compute_windowed_pf_snr_both(
+    trades: Optional[Sequence[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Monthly and quarterly windowed-PF SNR. Combo into composite is still open."""
+    return {
+        "monthly": compute_windowed_pf_snr(trades, "month"),
+        "quarterly": compute_windowed_pf_snr(trades, "quarter"),
+    }
+
+
+def load_trades_from_backtest_json(path: Union[str, Path]) -> List[Dict[str, Any]]:
+    """Read ``trades[]`` from a full ``backtest_*.json``. Compact index has none."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        _logger.error("Failed to read backtest JSON %s", path, exc_info=True)
+        return []
+    if not isinstance(data, dict):
+        _logger.error("Backtest JSON %s is not an object", path)
+        return []
+    trades = data.get("trades")
+    if not isinstance(trades, list):
+        return []
+    return [t for t in trades if isinstance(t, dict)]
+
+
+def compute_windowed_pf_snr_from_backtest_json(
+    path: Union[str, Path],
+) -> Dict[str, Any]:
+    """Windowed-PF SNR from a full keep JSON. Compact index/result rows cannot."""
+    try:
+        trades = load_trades_from_backtest_json(path)
+    except Exception:
+        _logger.error("Windowed PF SNR failed for %s", path, exc_info=True)
+        return {
+            "monthly": _snr_skip("monthly", _SKIP_BAD_PATH, 0),
+            "quarterly": _snr_skip("quarterly", _SKIP_BAD_PATH, 0),
+            "path": str(path),
+        }
+    both = compute_windowed_pf_snr_both(trades)
+    both["path"] = str(path)
+    return both

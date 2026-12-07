@@ -28,6 +28,11 @@ META_NUMERIC_KEYS: tuple[str, ...] = (
     "hurst_trend_min",
     "hurst_range_max",
     "adx_trend_min",
+    # TR-META-SPLIT-CASH-1 family clips
+    "mr_cash_clip",
+    "momentum_cash_clip",
+    "mr_min_ticket_frac",
+    "min_shares",
 )
 
 # Nested leaf blocks (not mutated as a whole; their numeric children are).
@@ -45,6 +50,12 @@ DEFAULT_META_CONFIG: Dict[str, Any] = {
     "hurst_range_max": 0.45,
     "adx_trend_min": 25.0,
     "use_deviation_gate": True,
+    # 5% min ticket / 0.10 MR clip ⇒ cash floor 50%. Momentum 0.70 clip, n=1 share.
+    "use_family_cash_clips": True,
+    "mr_cash_clip": 0.10,
+    "momentum_cash_clip": 0.70,
+    "mr_min_ticket_frac": 0.05,
+    "min_shares": 1.0,
     "momentum": {},
     "mean_reversion": {},
 }
@@ -60,10 +71,14 @@ _META_BOUNDS: Dict[str, tuple[float, float]] = {
     "hurst_trend_min": (0.50, 0.70),
     "hurst_range_max": (0.30, 0.50),
     "adx_trend_min": (10.0, 40.0),
+    "mr_cash_clip": (0.02, 0.30),
+    "momentum_cash_clip": (0.20, 0.95),
+    "mr_min_ticket_frac": (0.02, 0.12),
+    "min_shares": (1.0, 10.0),
 }
 
 # Integer knobs after mutation.
-_META_INT_KEYS = frozenset({"regime_window", "sigma_lookback_bars"})
+_META_INT_KEYS = frozenset({"regime_window", "sigma_lookback_bars", "min_shares"})
 
 
 def default_meta_config() -> Dict[str, Any]:
@@ -103,6 +118,7 @@ def normalize_meta_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             out[k] = DEFAULT_META_CONFIG[k]
 
     out["use_deviation_gate"] = bool(out.get("use_deviation_gate", True))
+    out["use_family_cash_clips"] = bool(out.get("use_family_cash_clips", True))
 
     # Ensure leaf blocks are dicts
     for leaf in LEAF_BLOCKS:

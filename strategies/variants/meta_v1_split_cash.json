@@ -1,0 +1,25 @@
+{
+  "name": "meta_v1_split_cash",
+  "strategy": "meta",
+  "changes": {},
+  "meta_config": {
+    "regime_window": 120,
+    "confidence_floor": 0.5,
+    "size_scale": 1.0,
+    "deviation_sigma_mult": 2.0,
+    "sigma_lookback_bars": 20,
+    "index_vote_weight": 1.0,
+    "hurst_trend_min": 0.55,
+    "hurst_range_max": 0.45,
+    "adx_trend_min": 25.0,
+    "use_deviation_gate": true,
+    "use_family_cash_clips": true,
+    "mr_cash_clip": 0.10,
+    "momentum_cash_clip": 0.70,
+    "mr_min_ticket_frac": 0.05,
+    "min_shares": 1,
+    "momentum": {},
+    "mean_reversion": {}
+  },
+  "description": "TR-META-SPLIT-CASH-1 starting genome: MR 0.10 clip, 5% of equity min ticket (50% cash floor), n=1 share, momentum 0.70 clip may spend the floor. Sequential same-bar sizing, momentum first."
+}

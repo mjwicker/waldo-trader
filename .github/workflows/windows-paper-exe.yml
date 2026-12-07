@@ -1,0 +1,74 @@
+# Paper-only Windows .exe (TR-SHIP-EXE-1).
+# Public face stays paper-only. Do not send live orders. Do not advertise live.
+# Do not bundle API keys. Algorithmic trading can help and can lose money;
+# no guaranteed results; the user is responsible.
+name: Windows paper exe
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-paper-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Refuse secrets in the workspace
+        shell: pwsh
+        run: |
+          $forbidden = @(
+            "config/alpaca.json",
+            "config/openrouter.json",
+            "config/recovery_code.txt",
+            "secrets.json"
+          )
+          foreach ($p in $forbidden) {
+            if (Test-Path $p) {
+              throw "Refusing to build: $p must not exist in CI (no API keys)."
+            }
+          }
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build paper-only exe
+        run: python -m PyInstaller --noconfirm --clean waldotrader_paper.spec
+
+      - name: Confirm exe exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/WaldoTrader-Paper.exe")) {
+            throw "dist/WaldoTrader-Paper.exe was not produced"
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WaldoTrader-Paper-windows
+          path: dist/WaldoTrader-Paper.exe
+          if-no-files-found: error
+
+      - name: Attach exe to GitHub release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/WaldoTrader-Paper.exe
+          fail_on_unmatched_files: true
+          # Tag-push creates/updates a release so the paper exe is attached.
+          generate_release_notes: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name != 'release' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

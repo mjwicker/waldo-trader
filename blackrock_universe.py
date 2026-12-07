@@ -48,12 +48,35 @@ LOOKUP_MAX_ATTEMPTS = 3
 LOOKUP_SLEEP_S = 0.3  # between successful calls, to stay polite to Yahoo's endpoint
 
 
+# Named here, not only in the sector cache: blackrock_holdings.csv still has
+# GTLS (Chart Industries, delisted 2026-07-16). A cache delete without this
+# set comes back on the next build. No replacement ticker is added.
+_BUILD_EXCLUDED = frozenset({"GTLS"})
+
+
+def _excluded_symbols() -> set[str]:
+    """Tickers the screener and trend jobs refuse to query.
+
+    blackrock_holdings.csv is a static 13F paste and still lists delisted
+    names. The builder has to skip the same set or the next cache write puts
+    them back into blackrock_sector_cache.json.
+    """
+    from screener import _EXCLUDED_SYMBOLS  # noqa: PLC0415
+
+    return set(_EXCLUDED_SYMBOLS) | set(_BUILD_EXCLUDED)
+
+
 def _load_top_symbols(limit: int) -> list[dict[str, str]]:
-    """Read blackrock_holdings.csv and return the top `limit` rows by portfolio weight."""
+    """Read blackrock_holdings.csv and return the top `limit` rows by portfolio weight.
+
+    Delisted symbols are removed after the top-N cut so the next row does not
+    take the open slot.
+    """
     with _HOLDINGS_CSV.open(newline="") as fh:
         rows = list(csv.DictReader(fh))
     rows.sort(key=lambda r: float(r["portfolio_pct"]), reverse=True)
-    return rows[:limit]
+    excluded = _excluded_symbols()
+    return [r for r in rows[:limit] if r["symbol"] not in excluded]
 
 
 def _load_cache() -> dict[str, dict[str, str]]:
@@ -98,6 +121,13 @@ def _lookup_sector(symbol: str) -> str:
 def build(limit: int = DEFAULT_LIMIT) -> None:
     targets = _load_top_symbols(limit)
     cache = _load_cache()
+    excluded = _excluded_symbols()
+    stale = [sym for sym in cache if sym in excluded]
+    for sym in stale:
+        del cache[sym]
+    if stale:
+        _save_cache(cache)
+        log.info("Removed delisted symbols from sector cache: %s", ", ".join(sorted(stale)))
 
     todo = [t for t in targets if t["symbol"] not in cache]
     log.info(

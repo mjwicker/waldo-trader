@@ -8,12 +8,13 @@ on ≥ 3 of the last 5 trading days), excludes already-held positions, and write
 the top 3 candidates to waldotrader_data/trend_candidates.json.
 
 Intended to be run daily (5 min after the close executor):
-  55 16 * * 1-5  cd /home/michaelwicker/Documents/Waldo/WaldoTrader && \\
+  55 16 * * 1-5  cd $WALDO_TRADER_DIR && \\
                  venv/bin/python trend_finder.py >> logs/trend_$(date +%%Y%%m%%d).log 2>&1
 """
 
 import json
 import logging
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -42,6 +43,24 @@ _TREND_OUT = _DATA_DIR / "trend_candidates.json"
 _TREND_FULL_OUT = _DATA_DIR / "trend_candidates_full.json"
 _TREND_CAPPED_OUT = _DATA_DIR / "trend_candidates_capped.json"
 _DATA_DIR.mkdir(exist_ok=True)
+
+def _archive_path(default: Path) -> Path:
+    """Resolve an archive output path, honoring WALDOTRADER_DATA_DIR.
+
+    The module-level *_OUT constants are bound at import time, before any
+    test fixture can set WALDOTRADER_DATA_DIR, so they always point at the
+    real waldotrader_data/. When the env var is set, redirect to the same
+    filename under that directory (same convention as
+    security.lifecycle.audit_data_dir). Resolved at call time so a later
+    env change is honored.
+    """
+    override = os.environ.get("WALDOTRADER_DATA_DIR")
+    if not override:
+        return default
+    out_dir = Path(override)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / default.name
+
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -72,7 +91,12 @@ def load_members() -> list[dict[str, str]]:
         if age < MEMBER_CACHE_MAX_AGE_SECONDS:
             log.info("Using cached index members (age %.1f h)", age / 3600)
             with _MEMBER_CACHE.open() as fh:
-                return json.load(fh)
+                members = json.load(fh)
+            # Same delisted-symbol set as screener.load_or_refresh_members.
+            # A fresh index_members_cache.json still names GTLS until the next
+            # screener refresh; this read is the list the trend job downloads.
+            from screener import _EXCLUDED_SYMBOLS  # noqa: PLC0415
+            return [m for m in members if m["symbol"] not in _EXCLUDED_SYMBOLS]
         log.info("Member cache is %.1f h old — refreshing via screener", age / 3600)
     else:
         log.info("No member cache — fetching via screener")
@@ -227,13 +251,13 @@ def run_trend_finder(*, no_cap: bool = False) -> None:
 
     # Archive both views unconditionally so a --no-cap run never loses the
     # capped list, and a normal run never loses the full pre-cap list.
-    with _TREND_FULL_OUT.open("w") as fh:
+    with _archive_path(_TREND_FULL_OUT).open("w") as fh:
         json.dump({"generated_at": generated_at, "candidates": scored}, fh, indent=2)
-    log.info("Wrote %s (%d, uncapped)", _TREND_FULL_OUT, len(scored))
+    log.info("Wrote %s (%d, uncapped)", _archive_path(_TREND_FULL_OUT), len(scored))
 
-    with _TREND_CAPPED_OUT.open("w") as fh:
+    with _archive_path(_TREND_CAPPED_OUT).open("w") as fh:
         json.dump({"generated_at": generated_at, "candidates": top}, fh, indent=2)
-    log.info("Wrote %s (%d, capped)", _TREND_CAPPED_OUT, len(top))
+    log.info("Wrote %s (%d, capped)", _archive_path(_TREND_CAPPED_OUT), len(top))
 
     # Live file — the one load_screened_tickers()/research_loop.py actually reads.
     live = scored if no_cap else top

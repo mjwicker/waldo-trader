@@ -4,8 +4,13 @@
     "band_type": "keltner",
     "keltner_ema_period": 20,
     "keltner_atr_period": 10,
-    "keltner_mult": 2.0
+    "keltner_mult": 2.0,
+    "reserve_pct": 0.2,
+    "stop_loss_percent": 5.0,
+    "max_hold_days": 0,
+    "trailing_stop_pct": 5.0,
+    "candidate_score_threshold": 0.0
   },
-  "description": "Keltner Channel reversion (EMA20 +/- 2x ATR10) instead of Bollinger Bands — #2 most robust mean-reversion variant behind RSI reversion per the external mass-backtest research that motivated this variant (survived on 18 of 30 tested assets in that study; not yet independently verified against WaldoTrader's own universe/history).",
+  "description": "Keltner Channel reversion (EMA20 +/- 2x ATR10) instead of Bollinger Bands \u2014 #2 most robust mean-reversion variant behind RSI reversion per the external mass-backtest research that motivated this variant (survived on 18 of 30 tested assets in that study; not yet independently verified against WaldoTrader's own universe/history).",
   "strategy": "mean_reversion"
 }

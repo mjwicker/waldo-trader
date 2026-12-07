@@ -10,7 +10,10 @@
     "trailing_stop_pct": 5.0,
     "cross_sectional": true,
     "xs_lookback": 20,
-    "xs_top_n": 5
+    "xs_top_n": 5,
+    "reserve_pct": 0.2,
+    "max_hold_days": 0,
+    "candidate_score_threshold": 0.0
   },
-  "description": "Cross-sectional reformulation: only enters the top 5 symbols by 20d/5d-return + volume-ratio rank each bar, instead of trading every symbol that independently crosses. Naked single-asset momentum scored near-zero in the external mass-backtest research that motivated this variant; the cross-sectional version scored substantially better there. Same universe-sourced-from-screener-winners caveat as other cross-sectional work — ranking within an already-filtered universe will structurally flatter results versus a truly unconstrained universe; not yet independently verified against WaldoTrader's own full history."
+  "description": "Cross-sectional reformulation: only enters the top 5 symbols by 20d/5d-return + volume-ratio rank each bar, instead of trading every symbol that independently crosses. Naked single-asset momentum scored near-zero in the external mass-backtest research that motivated this variant; the cross-sectional version scored substantially better there. Same universe-sourced-from-screener-winners caveat as other cross-sectional work \u2014 ranking within an already-filtered universe will structurally flatter results versus a truly unconstrained universe; not yet independently verified against WaldoTrader's own full history."
 }

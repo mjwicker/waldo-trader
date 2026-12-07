@@ -71,7 +71,7 @@ class CodingAgent:
         variant_configs = [
             {
                 "name": "v1_rsi_25",
-                "changes": {"rsi_oversold": 25, "take_profit": 0.10},
+                "changes": {"rsi_oversold": 25, "take_profit_percent": 10.0},
                 "description": "RSI oversold 25, take-profit 10%"
             },
             {

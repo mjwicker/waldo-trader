@@ -2,7 +2,7 @@
   "name": "v1_rsi_25",
   "changes": {
     "rsi_oversold": 25,
-    "take_profit": 0.1
+    "take_profit_percent": 10.0
   },
   "description": "RSI oversold 25, take-profit 10%",
   "strategy": "mean_reversion"

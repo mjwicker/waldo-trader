@@ -1,0 +1,16 @@
+[Unit]
+Description=WaldoTrader weekly research sweep (low priority, resumable)
+# At most 3 starts per 6 hours, so Restart=on-failure cannot loop forever on a
+# persistent failure.
+StartLimitIntervalSec=6h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+# Edit this path: %h is the user home; point it at your WaldoTrader checkout.
+ExecStart=%h/waldo-trader/scripts/run_scheduled_research.sh
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+Restart=on-failure
+RestartSec=300

@@ -27,6 +27,11 @@ MetaStrategy(config)
       index_data             dict   {symbol: DataFrame} SPY/QQQ macro vote.
       confidence_floor       float  Below this → equal-weight sizing (qty=0).
       size_scale             float  Multiplier on confidence → quantity.
+      use_family_cash_clips  bool   Size buys from family cash clips (default True).
+      mr_cash_clip           float  MR buy = this fraction of current cash (0.10).
+      momentum_cash_clip     float  Momentum buy = this fraction of current cash (0.70).
+      mr_min_ticket_frac     float  MR ticket must be ≥ this fraction of equity (0.05).
+      min_shares             float  Whole-share floor (default 1).
       deviation_sigma_mult   float  C in |return| ≶ C·σ (default 2.0).
       sigma_lookback_bars    int    Window for σ (default 20).
       use_deviation_gate     bool   Prefer MR inside C·σ band (default True).
@@ -54,11 +59,25 @@ import pandas as pd
 
 from regime_classifier import (
     classify_regime_with_confidence,
+    rolling_window_metrics,
     _index_regime_vote,
 )
-from strategies.base import BaseStrategy, TradeSignal
+from strategies.base import (
+    BaseStrategy,
+    SeriesCache,
+    TradeSignal,
+    indexed_position,
+    rolling_std_fresh,
+)
 from strategies.mean_reversion import MeanReversionStrategy
 from strategies.momentum import MomentumStrategy
+from strategies.meta_sizing import (
+    FAMILY_MEAN_REVERSION,
+    FAMILY_MOMENTUM,
+    apply_family_cash_clips,
+    extract_portfolio,
+    iter_symbol_items,
+)
 
 # Default rolling window used when the caller does not specify one.
 DEFAULT_REGIME_WINDOW = 120
@@ -70,8 +89,15 @@ class MetaStrategy(BaseStrategy):
     matches its current regime, re-evaluating regime on every bar.
     """
 
+    # Backtester.run() may hand this strategy PrefixView series. They are
+    # forwarded untouched to the leaf strategies (which are indexed-aware too)
+    # and used here to read a precomputed deviation z-score at the current bar.
+    # Plain lists (live path, tests) take the original per-call computation.
+    supports_indexed_series = True
+
     def __init__(self, config: Dict):
         super().__init__("Meta", config)
+        self._cache = SeriesCache()
 
         self.regime_window: int = int(config.get("regime_window", DEFAULT_REGIME_WINDOW))
         self._index_data: Optional[Dict[str, pd.DataFrame]] = config.get("index_data")
@@ -83,6 +109,11 @@ class MetaStrategy(BaseStrategy):
         self.sigma_lookback_bars: int = int(config.get("sigma_lookback_bars", 20))
         self.use_deviation_gate: bool = bool(config.get("use_deviation_gate", True))
         self.index_vote_weight: float = float(config.get("index_vote_weight", 1.0))
+        self.use_family_cash_clips: bool = bool(config.get("use_family_cash_clips", True))
+        self.mr_cash_clip: float = float(config.get("mr_cash_clip", 0.10))
+        self.momentum_cash_clip: float = float(config.get("momentum_cash_clip", 0.70))
+        self.mr_min_ticket_frac: float = float(config.get("mr_min_ticket_frac", 0.05))
+        self.min_shares: float = float(config.get("min_shares", 1.0))
 
         momentum_cfg: Dict = config.get("momentum", {}) or {}
         mean_rev_cfg: Dict = config.get("mean_reversion", {}) or {}
@@ -128,6 +159,9 @@ class MetaStrategy(BaseStrategy):
         n = self.sigma_lookback_bars
         if len(prices) < n + 2:
             return None
+        ctx = indexed_position(prices)
+        if ctx is not None:
+            return self._deviation_zscore_idx(ctx[0], ctx[1], n)
         # Exclude the triggering bar from the σ window (same idea as regime_classifier).
         window = prices[-(n + 1) : -1]
         log_returns = np.diff(np.log(np.array(window, dtype=float)))
@@ -138,6 +172,59 @@ class MetaStrategy(BaseStrategy):
             return None
         daily_return = (prices[-1] - prices[-2]) / prices[-2]
         return abs(float(daily_return)) / sigma
+
+    def _deviation_zscore_idx(self, full: List[float], idx: int, n: int) -> Optional[float]:
+        """Cached twin of the body of _deviation_zscore for the prefix full[:idx+1].
+
+        The sigma window excludes the triggering bar: log returns between
+        bars idx-n .. idx-1, i.e. lr[idx-n+1 .. idx-1] where lr[k] =
+        log(p[k]) - log(p[k-1]). Every entry uses bars <= idx only.
+        """
+        if n - 1 < 2:
+            return None
+
+        def build():
+            arr = self._cache.array(full)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lr = np.diff(np.log(arr), prepend=np.nan)
+            # sigma_at[j] = std of lr[j-n+1 .. j-1]  (n-1 values ending the bar before j)
+            win_std = rolling_std_fresh(lr, n - 1, ddof=1)
+            sigma_at = np.full(arr.shape[0], np.nan)
+            sigma_at[1:] = win_std[:-1]
+            return sigma_at
+
+        sigma = float(self._cache.get(full, ("dev_sigma", n), build)[idx])
+        if sigma <= 0:
+            return None
+        daily_return = (full[idx] - full[idx - 1]) / full[idx - 1]
+        return abs(float(daily_return)) / sigma
+
+    def _precomputed_regime_metrics(
+        self, prices: List[float]
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """
+        Hurst and autocorrelation for the regime window ending at the current bar,
+        read from a once-per-symbol vectorized pass.
+
+        Returns (None, None) whenever the reference per-window functions must run:
+        plain-list series (live path, tests), a prefix shorter than regime_window
+        (the first regime_window - 1 bars of a symbol), or a window the vectorized
+        form could not reproduce (stored as NaN).
+        """
+        ctx = indexed_position(prices)
+        if ctx is None:
+            return None, None
+        full, idx = ctx
+        if idx + 1 < self.regime_window:
+            return None, None
+
+        def build():
+            return rolling_window_metrics(self._cache.array(full), self.regime_window)
+
+        hurst_arr, autocorr_arr = self._cache.get(full, ("regime_metrics", self.regime_window), build)
+        h = float(hurst_arr[idx])
+        ac = float(autocorr_arr[idx])
+        return (h if np.isfinite(h) else None), (ac if np.isfinite(ac) else None)
 
     def _classify_symbol(
         self,
@@ -156,15 +243,16 @@ class MetaStrategy(BaseStrategy):
 
         C is ``deviation_sigma_mult`` (evolvable meta knob).
         """
-        window = prices[-self.regime_window :] if len(prices) > self.regime_window else prices
+        window = prices[-self.regime_window :] if len(prices) > self.regime_window else list(prices)
 
         # Soften macro vote when index_vote_weight is low (0 → skip).
         effective_vote = index_vote
         if effective_vote is not None and self.index_vote_weight < 0.5:
             effective_vote = None
 
+        hurst, autocorr = self._precomputed_regime_metrics(prices)
         regime, confidence = classify_regime_with_confidence(
-            window, index_vote=effective_vote
+            window, index_vote=effective_vote, hurst=hurst, autocorr=autocorr
         )
 
         if self.use_deviation_gate:
@@ -215,7 +303,9 @@ class MetaStrategy(BaseStrategy):
         self._current_regimes = {}
         self._current_confidences = {}
 
-        for symbol, data in market_data.items():
+        for symbol, data in iter_symbol_items(market_data):
+            if not isinstance(data, dict):
+                continue
             prices: List[float] = data.get("prices", [])
             if not prices:
                 # No price history — default to momentum (exploratory path)
@@ -258,36 +348,52 @@ class MetaStrategy(BaseStrategy):
         signals: List[TradeSignal] = []
 
         if momentum_data:
-            signals.extend(self._momentum.generate_signals(momentum_data))
+            for sig in self._momentum.generate_signals(momentum_data):
+                sig.strategy_family = FAMILY_MOMENTUM
+                signals.append(sig)
 
         if mean_rev_data:
-            signals.extend(self._mean_rev.generate_signals(mean_rev_data))
+            for sig in self._mean_rev.generate_signals(mean_rev_data):
+                sig.strategy_family = FAMILY_MEAN_REVERSION
+                signals.append(sig)
 
-        # Apply regime confidence as a proportional sizing weight.
-        #
-        # Leaf strategies emit signals with quantity=0 (meaning "size me
-        # automatically").  MetaStrategy overrides quantity with the regime
-        # confidence score (0.5–1.0) so the backtester can scale the
-        # per-signal dollar allocation proportionally instead of always
-        # assigning the full equal-weight share.
-        #
-        # A confidence of 1.0 → full equal-weight allocation.
-        # A confidence of 0.5 → half the equal-weight allocation (tied ballot).
-        # Signals from strategies that already carry a non-zero quantity
-        # (e.g. explicit exit quantities from leaf strategies) are left
-        # unchanged to preserve their semantics.
-        for sig in signals:
-            if sig.action in ("buy", "sell") and sig.quantity <= 0:
-                confidence = self._current_confidences.get(sig.symbol, 0.5)
-                # TR-4: below confidence_floor → equal-weight fallback (qty=0).
-                if confidence < self.confidence_floor:
-                    sig.quantity = 0.0
-                else:
-                    # Proportional weight, scaled by size_scale, clamped to (0, 1].
-                    weight = confidence * self.size_scale
-                    sig.quantity = min(1.0, max(1e-6, weight))
+        cash, equity = extract_portfolio(market_data)
+        use_clips = (
+            self.use_family_cash_clips
+            and cash is not None
+            and equity is not None
+        )
 
-        # Mirror position state so BaseStrategy.get_position() stays current.
+        if use_clips:
+            kept: List[TradeSignal] = []
+            for sig in signals:
+                if sig.action == "buy":
+                    confidence = self._current_confidences.get(sig.symbol, 0.5)
+                    if confidence < self.confidence_floor:
+                        continue
+                kept.append(sig)
+            signals = apply_family_cash_clips(
+                kept,
+                cash=float(cash),
+                equity=float(equity),
+                mr_cash_clip=self.mr_cash_clip,
+                momentum_cash_clip=self.momentum_cash_clip,
+                mr_min_ticket_frac=self.mr_min_ticket_frac,
+                min_shares=self.min_shares,
+            )
+        else:
+            # Pre-clip path: regime confidence as a proportional sizing weight.
+            # quantity=0 means "size me automatically"; (0, 1] is a fraction of
+            # equal-weight. Explicit exit quantities are left unchanged.
+            for sig in signals:
+                if sig.action in ("buy", "sell") and sig.quantity <= 0:
+                    confidence = self._current_confidences.get(sig.symbol, 0.5)
+                    if confidence < self.confidence_floor:
+                        sig.quantity = 0.0
+                    else:
+                        weight = confidence * self.size_scale
+                        sig.quantity = min(1.0, max(1e-6, weight))
+
         for sig in signals:
             self.record_trade(sig)
 

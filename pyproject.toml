@@ -10,6 +10,7 @@ markers = [
     # letting the 24 most expensive tests in the suite go unmarked entirely.
     "slow: takes multiple seconds+ of real wall time to run (unbounded real backtest sweep, full-universe data load, etc.) — cost-based, not topic-based",
     "full_schedule: opt out of the autouse schedule-shrink fixture (tests/conftest.py::_shrink_sweep_schedule) when a test genuinely needs the real preserve/explore/exploit iteration counts, not the shrunk 1/1/1 default",
+    "timeout: mark a test with a hard wall-clock timeout (pytest-timeout plugin) — e.g. @pytest.mark.timeout(60) for 60 seconds, or @pytest.mark.timeout(60, method='thread') to interrupt via thread daemon",
 ]
 
 [dependency-groups]
@@ -21,6 +22,7 @@ dev = [
     "pandas>=2.3.3",
     "pandas-ta>=0.4.71b0",
     "pytest>=9.0.3",
+    "pytest-timeout>=2.1.0",
     "rich>=15.0.0",
     "yfinance>=1.3.0",
 ]

@@ -14,14 +14,13 @@ Usage:
 import json
 import argparse
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Any
 import concurrent.futures
-import pandas as pd
 
 from prepare import (
     SIMULATED_CAPITAL, CHAMPION_ALLOCATION,
-    calculate_metrics, calculate_composite_score,
+    calculate_composite_score,
     download_data, GROWTH_TICKERS, STABLE_TICKERS
 )
 from backtest import Backtester
@@ -189,7 +188,8 @@ def run_single_experiment(variant_config: Dict, market_data: Dict, experiment_id
         "metadata": {
             "variant_config": variant_config,
             "description": variant_config.get("description", ""),
-            "num_trades": int(metrics.get("num_trades", 0) or 0),
+            # BacktestMetrics.to_dict() names the count total_trades.
+            "total_trades": int(metrics.get("total_trades", 0) or 0),
         },
     }
     return _tag_unit_error(result)
@@ -211,7 +211,7 @@ def load_all_variants() -> List[Dict]:
 
 def run_all_experiments_parallel(max_workers: int = 4) -> Dict[str, Any]:
     """Run all experiments in parallel."""
-    print(f"\n[EXPERIMENT RUNNER] Loading variants...")
+    print("\n[EXPERIMENT RUNNER] Loading variants...")
     
     variants = load_all_variants()
     
@@ -222,7 +222,7 @@ def run_all_experiments_parallel(max_workers: int = 4) -> Dict[str, Any]:
     print(f"Found {len(variants)} variants to test.")
     
     # Download market data (shared across all experiments)
-    print(f"Downloading market data...")
+    print("Downloading market data...")
     market_data = {}
     market_data.update(download_data(GROWTH_TICKERS))
     market_data.update(download_data(STABLE_TICKERS))
@@ -435,7 +435,7 @@ if __name__ == "__main__":
     else:
         # Run full experiments (paper trading via Alpaca)
         summary = run_all_experiments_parallel(max_workers=4)
-        print(f"\n=== Experiment Runner Summary ===")
+        print("\n=== Experiment Runner Summary ===")
         print(f"Total experiments: {summary['total_experiments']}")
         if summary.get("best_performer"):
             best = summary["best_performer"]

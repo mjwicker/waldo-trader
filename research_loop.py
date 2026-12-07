@@ -6,8 +6,22 @@ Inspired by Karpathy's nanochat autoresearch but for trading.
 Loads strategy parameter variants, runs backtests, compares to champion,
 and iteratively improves the strategy.
 
+Schedule (T-TRADER-RUNS-24-1): each strategy gets ONE 24-backtest sweep seeded
+from its own intra champion (current_champion_{family}.json): 1 preserve (the
+champion unchanged) + 8 explore + 15 exploit, all mutated from the champion's
+params. The champion's stored score is the bar a candidate must beat, but only
+while its validity key (scoring version + strategy code hash + screened-universe
+fingerprint) matches the current one. On a key mismatch the preserve run is
+executed first, its fresh score becomes the bar, and the champion file is
+re-stamped with the new key. When the key matches, the preserve run is skipped
+(its score is already known) and the sweep is 8 explore + 15 exploit. The 10
+seed variant files in strategies/variants/ stay on disk; ``--reseed`` runs the
+old per-seed schedule (1 preserve + 5 explore + 10 exploit per seed) on demand
+and is never used by the Sunday job.
+
 Usage:
     CLI:  python research_loop.py --strategy mean_reversion --runs 10
+          python research_loop.py --strategy momentum --reseed
           python research_loop.py --per-candidate --runs 10
     Module: from research_loop import ResearchLoop; loop.run()
              loop.run_per_candidate()  # routes each symbol to its best family
@@ -20,33 +34,68 @@ import random
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
-import pandas as pd
 import numpy as np
+import pandas as pd
 
 # Local imports
-from logging_utils import WaldoTraderLogger, ACTIVITY_LOG_PATH, emit_event  # noqa: E402
+from logging_utils import ACTIVITY_LOG_PATH, WaldoTraderLogger, emit_event
 
 # Defaults to logs/activity.md. Name kept as WIKI_LOG_PATH so existing tests can patch it.
 WIKI_LOG_PATH = ACTIVITY_LOG_PATH
 from prepare import (
-    SIMULATED_CAPITAL,
-    download_data,
     GROWTH_TICKERS,
+    SIMULATED_CAPITAL,
     STABLE_TICKERS,
+    download_data,
     load_screened_tickers,
+    universe_mode,
 )
 from regime_classifier import classify_candidates, strategy_family_for_regime
-from research.trade_profile import compute_trade_profile
+from strategies.champion_generation import (
+    archive_filename as _archive_filename,
+    assign_stamp as _assign_stamp,
+    canonical_family,
+    champion_id as _champion_id,
+    code_generation as _code_generation,
+    env_promote_only,
+    env_reset_intra,
+    family_label as _family_label,
+    generations_match as _generations_match,
+    stored_generation as _stored_generation,
+    stored_serial as _stored_serial,
+)
+from research.trade_profile import (
+    compute_trade_profile,
+    compute_windowed_pf_snr_both,
+    compute_windowed_pf_snr_from_backtest_json,
+)
 
 _logger = WaldoTraderLogger("research_loop")
 
 # Constants
 VARIANTS_DIR = Path("strategies/variants")
+
+# Version of the scoring function that produces ``composite_score`` (the
+# composite formula in _composite_score and its helpers). Part of every intra
+# champion's validity key (T-TRADER-RUNS-24-1): a stored score is only
+# comparable to a fresh one while this matches. Bump it by hand whenever the
+# formula changes. Evidence: momentum went ~inf -> ~0.9 when the scoring
+# function changed, and the legacy score must never stand as the bar.
+SCORING_VERSION = 2
+
+# Strategy code files (under strategies/) hashed into the validity key. A score
+# from superseded strategy code is as non-comparable as one from a superseded
+# scorer (v0.5.43 case: mean_reversion's stored scores predate SCALEIN-FIX).
+_STRATEGY_CODE_FILES: dict[str, tuple[str, ...]] = {
+    "momentum": ("momentum.py",),
+    "mean_reversion": ("mean_reversion.py",),
+    "meta": ("meta.py", "meta_sizing.py"),
+}
 RESULTS_DIR = Path("results")
 TSV_DIR = Path("results")
 BACKTEST_TIMEOUT_SECONDS = 300  # 5 minutes per backtest run
@@ -56,13 +105,18 @@ DEFAULT_STRATEGY = "mean_reversion"
 # Variants whose changes dict has zero recognised keys silently collapse to
 # default parameters (identical hash to every other such variant).  Filtering
 # them out at load time surfaces the problem rather than hiding it.
-_RECOGNIZED_KEYS: Dict[str, Set[str]] = {
+_RECOGNIZED_KEYS: dict[str, set[str]] = {
     "mean_reversion": {
         # bb_length is the key consumed by MeanReversionStrategy (bb_period was a stale alias)
         "rsi_period", "rsi_oversold", "rsi_overbought", "bb_length", "bb_std",
         "macd_fast", "macd_slow", "macd_signal",
         "stop_loss_percent", "take_profit_percent",
-        "take_profit",  # alias used by parameter_v1_rsi_25.json
+        # Bare 'take_profit' (FRACTION, e.g. 0.0277 = 2.77%) is recognized as an
+        # alias of take_profit_percent so mutations of it are not a silent no-op.
+        # The 2026-07-26..2026-10-18 MR champion lineage carried this bare key
+        # while _build_strategy_instance read only take_profit_percent — every
+        # sweep in that window evolved a dead parameter (found 2026-10-19).
+        "take_profit",
         "volume_confirmation", "min_volume_ratio", "volume_window",
         # Multi-timeframe alignment (TR-F3)
         "multi_timeframe", "timeframes",
@@ -78,9 +132,19 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         # to Bollinger, not a separate strategy family. Keep these out of
         # Bollinger-only variant JSONs and vice versa.
         "band_type", "keltner_ema_period", "keltner_atr_period", "keltner_mult",
+        # Evolvable backtester knobs (TR-EVOLVE-PARAMS-1)
+        "reserve_pct", "max_hold_days", "candidate_score_threshold",
+        # Trailing stop (TR-EVOLVE-PARAMS-1): ported from momentum so
+        # mean_reversion can evolve exit behaviour beyond fixed stop/target.
+        "trailing_stop_pct", "trim_fraction", "min_position_value",
+        # Scaling in/out (TR-MEANREV-SCALE-1): lets mean_reversion express
+        # conviction through position sizing (multiple entries/partial exits)
+        # instead of a single binary buy/sell.
+        "scale_in_pct", "scale_in_fraction", "max_scales",
+        "scale_out_pct", "scale_out_fraction",
     },
     "momentum": {
-        "fast_ma", "slow_ma", "momentum_period", "min_momentum",
+        "fast_ma", "slow_ma", "momentum_period", "min_momentum_period", "min_momentum",
         "atr_period", "volume_sma_period", "exit_cooldown_days",
         "stop_loss_percent",
         # Trail-stop rework (RFC resolved 2026-07-17): expose the gain-retracement
@@ -92,6 +156,15 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
         # Cross-sectional momentum (T-TRADER-XSMOM-1): rank-the-basket
         # reformulation of naked single-asset momentum, gated to entries only.
         "cross_sectional", "xs_lookback", "xs_top_n",
+        # Evolvable backtester knobs (TR-EVOLVE-PARAMS-1)
+        "reserve_pct", "max_hold_days", "candidate_score_threshold",
+    },
+    "meta": {
+        "regime_window", "confidence_floor", "size_scale",
+        "deviation_sigma_mult", "sigma_lookback_bars", "index_vote_weight",
+        "hurst_trend_min", "hurst_range_max", "adx_trend_min",
+        "use_deviation_gate", "use_family_cash_clips",
+        "mr_cash_clip", "momentum_cash_clip", "mr_min_ticket_frac", "min_shares",
     },
 }
 
@@ -101,12 +174,113 @@ _RECOGNIZED_KEYS: Dict[str, Set[str]] = {
 # Defined here (not imported) to avoid a circular import — run_backtest_experiment
 # imports _run_real_backtest and _convert_yfinance_to_backtest_format from this module.
 
-# Activity-bonus floor/ceiling (T-TRADER-ENTRY-1): a strategy trading at
-# ~1x/year scores near-zero on the activity term; 24+x/year gets full credit.
-# These are trade FREQUENCY bounds, not a target — anything at or above the
-# ceiling is treated as "active enough", it does not need to trade more.
-_ACTIVITY_FLOOR_TRADES_PER_YEAR = 1.0
-_ACTIVITY_CEILING_TRADES_PER_YEAR = 24.0
+# TR-ACTIVITY-BELL-1: one bell on trades/year replaces the old floor/ceiling
+# plateau (4→36 then 1.0 forever), the hard _MIN_TRADES_PER_YEAR=12 gate, and
+# the disabled fills-per-run _HARD_SANITY_TRADE_BOUND as the *scoring* high
+# end. Opt-in ENFORCE_TRADE_COUNT_SANITY stays False (it false-positived on
+# multi-name meta books); do not re-arm it.
+#
+# Michael 2026-08-26: peak in 100–1000 tpy so ranking prefers books that
+# produce information on a daily cadence without needing hourly or
+# minute-by-minute fills (residential bandwidth). Cycle 66's P10/P50/P90 of
+# four same-day keep-meta books (560/588/594) is retired as the live ruler.
+# low_half=100, peak=365 (≈1/calendar-day), high_half=1000 (≈4/trading-day;
+# market-hour "hourly" is ~1600 tpy). n=1. Live shape is Hill: a sparse or
+# spammy book can still win if PF/Sharpe are exceptional enough to pay for
+# the smaller activity sliver.
+#
+# T-TRADER-ACTIVITY-STEEPEN-1 (Michael ruling 2026-11-05, band approved as-is;
+# counterfactual election recorded in the task Notes 2026-11-10): steeper,
+# higher-peaked bell so sparse books with giant PF stop riding a ~0.43 credit
+# (Meta.2.22: backtest PF ~2749 at ~8 tpy, live PF ~4.6). peak=750 (upper end
+# of the 500-750 band), low_half=300 (band 200-300), n_low=2 (band 2-3),
+# high_half=2000 (scaled with the peak: the old 1000 would sit only 250 above a
+# 750 peak and make the high side the accidental bottleneck). Credit at
+# 12/24/100/365/750 tpy: 0.271/0.278/0.324/0.577/1.000. Hill body unchanged.
+# SCORING_VERSION was bumped to 2 with this change so stored champion scores
+# (old scale) are re-run as preserves on the next Sunday sweep.
+_ACTIVITY_PEAK_TPY = 750.0
+_ACTIVITY_LOW_HALF_TPY = 300.0
+_ACTIVITY_HIGH_HALF_TPY = 2000.0
+_ACTIVITY_N_LOW = 2.0
+_ACTIVITY_N_HIGH = 1.0
+
+# Zero-loss books report profit_factor = +inf (total wins / 0 losses).
+# Infinity must not enter the composite product. This finite stand-in
+# means "no losses recorded"; it is not a cap on measured PF.
+# TR-PF-TAPER-1 retired the 10.0 cap, so a real PF of 10.0 and a zero-loss
+# book must not score alike. 1000 sits above the 2026-08-23 audit range
+# of measured books that used to collapse at the cap (10.8–123.1).
+_PF_ZERO_LOSS_SENTINEL = 1000.0
+
+# Weighted-sum path divides finite PF by this scale so a PF of 10 maps to
+# 1.0. This is a unit conversion, not a cap: values above 10 may exceed
+# 1.0 on that component (TR-PF-TAPER-1).
+_PF_WEIGHT_SCALE = 10.0
+
+
+def _hill_activity(
+    x: float,
+    peak: float,
+    low_half: float,
+    high_half: float,
+    n_low: float = 1.0,
+    n_high: float = 1.0,
+) -> float:
+    """Asymmetric Hill bell. 1.0 at peak, 0.5 at low_half / high_half.
+
+    Pluggable body (TR-ACTIVITY-BELL-1). n starts at 1.
+    """
+    if x <= peak:
+        denom = peak - low_half
+        if denom <= 0.0:
+            return 1.0 if x == peak else 0.0
+        d_low = max(0.0, peak - x)
+        return 1.0 / (1.0 + (d_low / denom) ** n_low)
+    denom = high_half - peak
+    if denom <= 0.0:
+        return 1.0 if x == peak else 0.0
+    d_high = max(0.0, x - peak)
+    return 1.0 / (1.0 + (d_high / denom) ** n_high)
+
+
+def _exponential_activity(
+    x: float,
+    peak: float,
+    low_half: float,
+    high_half: float,
+    n_low: float = 1.0,
+    n_high: float = 1.0,
+) -> float:
+    """Half-life drop-in: 0.5 ** (d / half) on each side.
+
+    Same peak / low_half / high_half as Hill (1.0 / 0.5 / 0.5). n unused;
+    kept so the two shapes share a signature. Low-side credit with the
+    default peak 365 / low_half 100 (tpy = trades per year): this body
+    gives 0.386 at 1 tpy and 0.389 at 4 tpy; Hill at n=1 gives 0.421 and
+    0.423. The two shapes differ by about 0.035 there, so swapping to this
+    body does not meaningfully thin the low-side tail. Michael decided
+    2026-10-11 (re-confirmed 2026-10-14, T-TRADER-ACTIVITY-LOW-1) to keep
+    Hill n=1: the low side discounts inactive books' PF as designed
+    (T-TRADER-ENTRY-1). This body stays as a documented alternative only.
+    """
+    del n_low, n_high
+    if x <= peak:
+        half = peak - low_half
+        if half <= 0.0:
+            return 1.0 if x == peak else 0.0
+        d_low = max(0.0, peak - x)
+        return 0.5 ** (d_low / half)
+    half = high_half - peak
+    if half <= 0.0:
+        return 1.0 if x == peak else 0.0
+    d_high = max(0.0, x - peak)
+    return 0.5 ** (d_high / half)
+
+
+# Live ranking uses Hill (Michael 2026-08-26). Exponential remains the
+# documented steeper drop-in if a later date-split on n still leaves a fat tail.
+_ACTIVITY_SHAPE = _hill_activity
 
 
 def _activity_factor(trades_per_year: float | None) -> float:
@@ -115,22 +289,34 @@ def _activity_factor(trades_per_year: float | None) -> float:
     Returns 1.0 (full credit, no penalty) when trades_per_year is None — this
     keeps existing call sites that don't have trade-frequency data on hand
     (e.g. legacy index rows without a trade_profile) backward compatible
-    instead of silently zeroing their score.
+    instead of silently zeroing their score. Negative tpy maps to 0.0.
+    Calls `_ACTIVITY_SHAPE` (Hill and exponential share peak/low_half/high_half).
     """
     if trades_per_year is None:
         return 1.0
-    span = _ACTIVITY_CEILING_TRADES_PER_YEAR - _ACTIVITY_FLOOR_TRADES_PER_YEAR
-    return min(max((trades_per_year - _ACTIVITY_FLOOR_TRADES_PER_YEAR) / span, 0.0), 1.0)
+    if trades_per_year <= 0.0:
+        return 0.0
+    return float(
+        _ACTIVITY_SHAPE(
+            float(trades_per_year),
+            _ACTIVITY_PEAK_TPY,
+            _ACTIVITY_LOW_HALF_TPY,
+            _ACTIVITY_HIGH_HALF_TPY,
+            _ACTIVITY_N_LOW,
+            _ACTIVITY_N_HIGH,
+        )
+    )
 
 
 def _composite_score(
-    sharpe: float,
+    sharpe: float | None,
     max_drawdown_pct: float,
     profit_factor: float,
     weights: dict[str, float] | None = None,
     win_rate: float = 0.0,
     sortino: float | None = None,
     trades_per_year: float | None = None,
+    num_trades: int | None = None,
 ) -> float:
     """
     Composite score for a backtest result.
@@ -139,8 +325,9 @@ def _composite_score(
     * activity_factor.
 
     With weights dict (from variant config "changes.weights"): weighted sum of
-    normalized metric components. Each component is scaled to [0, 1] before
-    weighting so the weights are meaningful across metrics with different ranges.
+    normalized metric components. Sharpe/Sortino/win_rate/drawdown/activity
+    are scaled to [0, 1]; profit_factor is divided by _PF_WEIGHT_SCALE and
+    may exceed 1.0 (TR-PF-TAPER-1 removed the 10.0 cap).
     Supported weight keys: "sharpe", "profit_factor", "win_rate",
     "drawdown_penalty", "sortino", "activity". Unknown keys are silently
     ignored.
@@ -148,26 +335,47 @@ def _composite_score(
     Args:
         sharpe: Annualized Sharpe ratio.
         max_drawdown_pct: Max drawdown as a percentage (e.g. 12.5 = 12.5%).
-        profit_factor: Total wins / total losses (0.0 if no losing trades).
+        profit_factor: Total wins / total losses. +inf (zero losses) is
+            Laplace-smoothed to PF = num_trades when num_trades is known
+            (T-TRADER-PF-LAPLACE-1: one synthetic average-sized loss, so
+            gp / (0 + gp/n) = n); otherwise it falls back to
+            _PF_ZERO_LOSS_SENTINEL so the product stays finite. Measured
+            finite PF is used raw; there is no 10.0 cap (TR-PF-TAPER-1).
+        num_trades: Total trades in the backtest (the Laplace book depth for
+            a zero-loss book). None or <= 0 means unknown; only affects
+            profit_factor == +inf.
         weights: Optional dict mapping metric name → weight (should sum to ~1.0).
         win_rate: Fraction of winning trades (0–1). Used only when weights provided.
         sortino: Annualized Sortino ratio. Falls back to sharpe if None.
         trades_per_year: Trade frequency (from trade_profile's "trades_per_year",
             the field already computed by compute_trade_profile()). None means
             "unknown" — treated as full activity credit for backward
-            compatibility (T-TRADER-ENTRY-1: added so the composite score
-            stops rewarding strategies that generate ~0 trades/year with the
-            "fewer trades → lower drawdown → higher score" loophole; see
-            _activity_factor).
+            compatibility (T-TRADER-ENTRY-1). TR-ACTIVITY-BELL-1 maps known
+            tpy through `_activity_factor` (bell, not a floor/ceiling plateau).
 
     Returns:
-        Composite score >= 0.0. Returns 0.0 for degenerate inputs.
+        Composite score >= 0.0. Returns 0.0 for degenerate inputs. Low and
+        high tpy are scored by the activity bell rather than a hard min-trades
+        disqualification (TR-ACTIVITY-BELL-1 replaced TR-MIN-TRADES-1).
     """
+    # None / non-finite is "insufficient_data" from prepare.calculate_metrics,
+    # not a measured 0.0 Sharpe. Do not promote; do not coerce into the
+    # weighted clamp below (TR-SHARPE-FLOOR-1).
+    if sharpe is None or not np.isfinite(sharpe):
+        return 0.0
     if sharpe <= 0:
         return 0.0
     dd_fraction = min(max(max_drawdown_pct, 0.0), 100.0) / 100.0
-    pf_capped = min(profit_factor, 10.0) if profit_factor != float("inf") else 10.0
-    if pf_capped <= 0:
+    if profit_factor == float("inf"):
+        if num_trades is not None and num_trades > 0:
+            pf_finite = float(num_trades)
+        else:
+            pf_finite = _PF_ZERO_LOSS_SENTINEL
+    elif not np.isfinite(profit_factor):
+        return 0.0
+    else:
+        pf_finite = float(profit_factor)
+    if pf_finite <= 0:
         return 0.0
 
     activity = _activity_factor(trades_per_year)
@@ -176,14 +384,15 @@ def _composite_score(
         # Default multiplicative formula — backward compatible, now gated by
         # the activity factor so a never-trades variant can't win on an
         # inflated profit_factor/near-zero drawdown alone (T-TRADER-ENTRY-1).
-        return max(sharpe * (1.0 - dd_fraction) * pf_capped * activity, 0.0)
+        return max(sharpe * (1.0 - dd_fraction) * pf_finite * activity, 0.0)
 
     # Weighted-sum path: normalize each metric to [0, 1] then apply weights.
-    # Sharpe/Sortino capped at 3.0 ("excellent" threshold); PF normalized to 10.
+    # Sharpe/Sortino capped at 3.0 ("excellent" threshold); PF scaled by
+    # _PF_WEIGHT_SCALE (not capped).
     effective_sortino = sortino if sortino is not None else sharpe
     components: dict[str, float] = {
         "sharpe": min(max(sharpe, 0.0), 3.0) / 3.0,
-        "profit_factor": pf_capped / 10.0,
+        "profit_factor": pf_finite / _PF_WEIGHT_SCALE,
         "win_rate": min(max(win_rate, 0.0), 1.0),
         "drawdown_penalty": 1.0 - dd_fraction,
         "sortino": min(max(effective_sortino, 0.0), 3.0) / 3.0,
@@ -193,10 +402,117 @@ def _composite_score(
     return max(score, 0.0)
 
 
+def _format_pf_snr_cell(row: dict[str, Any] | None) -> str:
+    """Print SNR or SKIP(reason). None is skip, not a 1.0 identity."""
+    if not row:
+        return "SKIP(n/a)"
+    if row.get("skipped") or row.get("snr") is None:
+        return f"SKIP({row.get('skip_reason') or 'n/a'})"
+    try:
+        return f"{float(row['snr']):.4f}"
+    except (TypeError, ValueError):
+        return "SKIP(n/a)"
+
+
+def rank_paper_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order paper results by existing composite_score (desc).
+
+    Attaches monthly and quarterly windowed-PF SNR as diagnostic fields.
+    Does not multiply SNR into composite_score: combining grains is still
+    open (TR-RELIABILITY-CV-1). Missing trades[] skips the term (no bonus,
+    no discount). Do not resurrect trade_rate / sigma(profit).
+    """
+    ranked = sorted(
+        [
+            r
+            for r in results
+            if r.get("status") not in ("crash", "timeout", "error")
+        ],
+        key=lambda r: r.get("composite_score") or 0.0,
+        reverse=True,
+    )
+    for r in ranked:
+        both = r.get("pf_snr")
+        if not isinstance(both, dict) or "monthly" not in both:
+            trades = r.get("trades")
+            if trades:
+                try:
+                    both = compute_windowed_pf_snr_both(trades)
+                except Exception:
+                    _logger.error(
+                        "windowed PF SNR failed for run_id=%s",
+                        r.get("run_id"),
+                        exc_info=True,
+                    )
+                    both = compute_windowed_pf_snr_both([])
+            else:
+                both = compute_windowed_pf_snr_both([])
+            r["pf_snr"] = both
+        monthly = both.get("monthly") or {}
+        quarterly = both.get("quarterly") or {}
+        r["pf_snr_monthly"] = monthly.get("snr")
+        r["pf_snr_quarterly"] = quarterly.get("snr")
+    return ranked
+
+
+def rank_paper_backtest_jsons(paths: list[Any]) -> list[dict[str, Any]]:
+    """Rank full keep JSONs (trades[] required). Compact index rows cannot SNR.
+
+    Sort key is the stored composite_score. SNR is reported on both grains
+    and is not multiplied into that score.
+    """
+    rows: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            _logger.error("Failed to read keep JSON %s for paper ranking", path, exc_info=True)
+            continue
+        if not isinstance(data, dict):
+            continue
+        try:
+            snr = compute_windowed_pf_snr_from_backtest_json(path)
+        except Exception:
+            _logger.error("windowed PF SNR failed for %s", path, exc_info=True)
+            snr = compute_windowed_pf_snr_both([])
+            snr["path"] = str(path)
+        data["pf_snr"] = {
+            "monthly": snr.get("monthly"),
+            "quarterly": snr.get("quarterly"),
+        }
+        data["pf_snr_monthly"] = (snr.get("monthly") or {}).get("snr")
+        data["pf_snr_quarterly"] = (snr.get("quarterly") or {}).get("snr")
+        data["_snr_path"] = str(path)
+        rows.append(data)
+    return rank_paper_results(rows)
+
+
+def format_paper_ranking_lines(
+    ranked: list[dict[str, Any]], limit: int = 10
+) -> list[str]:
+    """Human lines: composite_score rank plus both SNR grains."""
+    lines = [
+        "Paper ranking (composite_score). Windowed PF SNR monthly/quarterly "
+        "reported, not multiplied into composite:",
+    ]
+    for i, r in enumerate(ranked[:limit], 1):
+        both = r.get("pf_snr") or {}
+        lines.append(
+            f"  {i}. {r.get('run_id', '?')} "
+            f"score={float(r.get('composite_score') or 0.0):.4f} "
+            f"snr_m={_format_pf_snr_cell(both.get('monthly'))} "
+            f"snr_q={_format_pf_snr_cell(both.get('quarterly'))}"
+        )
+    if not ranked:
+        lines.append("  (no completed results)")
+    return lines
+
+
 # ======================= REAL BACKTEST ENGINE =======================
 # Uses the actual Backtester from backtest.py with yfinance historical data.
 
-def _convert_yfinance_to_backtest_format(market_data_df: Dict) -> Dict[str, Dict]:
+def _convert_yfinance_to_backtest_format(market_data_df: dict) -> dict[str, dict]:
     """
     Convert yfinance DataFrame dict to Backtester format.
     
@@ -225,7 +541,7 @@ def _convert_yfinance_to_backtest_format(market_data_df: Dict) -> Dict[str, Dict
     return result
 
 
-def _build_strategy_instance(variant_config: Dict):
+def _build_strategy_instance(variant_config: dict):
     """Build a strategy instance from variant config."""
     strategy_name = variant_config.get("strategy", "mean_reversion")
     changes = variant_config.get("changes", {})
@@ -247,6 +563,7 @@ def _build_strategy_instance(variant_config: Dict):
             "fast_ma": changes.get("fast_ma", 50),
             "slow_ma": changes.get("slow_ma", 200),
             "momentum_period": changes.get("momentum_period", 20),
+            "min_momentum_period": changes.get("min_momentum_period", changes.get("momentum_period", 20)),
             "min_momentum": changes.get("min_momentum", 1.05),
             "volume_sma_period": changes.get("volume_sma_period", 20),
             "atr_period": changes.get("atr_period", 14),
@@ -283,7 +600,14 @@ def _build_strategy_instance(variant_config: Dict):
             "macd_slow": changes.get("macd_slow", 26),
             "macd_signal": changes.get("macd_signal", 9),
             "stop_loss_percent": changes.get("stop_loss_percent", 5.0),
-            "take_profit_percent": changes.get("take_profit_percent", 8.0),
+            # take_profit (bare, FRACTION) is an alias of take_profit_percent:
+            # the MR champion lineage since 2026-07-26 carries the bare key, so
+            # read it too or the mutation is a silent no-op. Percent key wins
+            # when both are present (it is the canonical form).
+            "take_profit_percent": changes.get(
+                "take_profit_percent",
+                (changes["take_profit"] * 100.0) if "take_profit" in changes else 8.0,
+            ),
             "volume_confirmation": changes.get("volume_confirmation", False),
             "min_volume_ratio": changes.get("min_volume_ratio", 1.5),
             "volume_window": changes.get("volume_window", 20),
@@ -297,13 +621,25 @@ def _build_strategy_instance(variant_config: Dict):
             "keltner_ema_period": changes.get("keltner_ema_period", 20),
             "keltner_atr_period": changes.get("keltner_atr_period", 10),
             "keltner_mult": changes.get("keltner_mult", 2.0),
+            # Trailing stop (TR-EVOLVE-PARAMS-1)
+            "trailing_stop_pct": changes.get("trailing_stop_pct", 5.0),
+            "trim_fraction": changes.get("trim_fraction", 0.4),
+            "min_position_value": changes.get("min_position_value", 5.0),
+            # Scaling in/out (TR-MEANREV-SCALE-1) — threaded through here or
+            # these keys silently no-op, same failure mode as stop_loss_percent's
+            # history noted above.
+            "scale_in_pct": changes.get("scale_in_pct", 5.0),
+            "scale_in_fraction": changes.get("scale_in_fraction", 0.3),
+            "max_scales": changes.get("max_scales", 3),
+            "scale_out_pct": changes.get("scale_out_pct", 5.0),
+            "scale_out_fraction": changes.get("scale_out_fraction", 0.5),
         }
         return MeanReversionStrategy(config)
 
 
 def _run_walk_forward_split(
-    variant_config: Dict, hist_data: Dict[str, Dict], train_frac: float = 0.7
-) -> Dict[str, Any]:
+    variant_config: dict, hist_data: dict[str, dict], train_frac: float = 0.7
+) -> dict[str, Any]:
     """Anchored train/test split for walk-forward validation (T-TRADER-WALKFWD-1).
 
     Not a lookahead-bias fix — Backtester.run() already processes bars
@@ -327,8 +663,8 @@ def _run_walk_forward_split(
     """
     from backtest import Backtester
 
-    train_data: Dict[str, Dict] = {}
-    test_data: Dict[str, Dict] = {}
+    train_data: dict[str, dict] = {}
+    test_data: dict[str, dict] = {}
     for symbol, data in hist_data.items():
         prices = data.get("prices", [])
         n = len(prices)
@@ -350,7 +686,7 @@ def _run_walk_forward_split(
 
     changes = variant_config.get("changes", {})
 
-    def _score(split_data: Dict[str, Dict]) -> Optional[float]:
+    def _score(split_data: dict[str, dict]) -> float | None:
         if not split_data:
             return None
         strategy = _build_strategy_instance(variant_config)
@@ -361,6 +697,8 @@ def _run_walk_forward_split(
             position_size_adjustment=changes.get("position_size_adjustment", "equal"),
             dynamic_allocation=changes.get("dynamic_allocation", "equal"),
             growth_base=float(changes.get("growth_base", 1.0)),
+            reserve_pct=float(changes.get("reserve_pct", 0.20)),
+            max_hold_days=int(changes.get("max_hold_days", 0)),
         )
         result = bt.run(split_data)
         return result.get("metrics", {}).get("sharpe_ratio", 0.0)
@@ -375,9 +713,58 @@ def _run_walk_forward_split(
     return {"is_sharpe": is_sharpe, "oos_sharpe": oos_sharpe, "is_oos_ratio": is_oos_ratio}
 
 
+def apply_selective_walk_forward(
+    results: list[dict[str, Any]],
+    hist_data: dict[str, dict[str, Any]],
+    keep_n: int = 0,
+    split_fn: Any = None,
+) -> int:
+    """Attach walk-forward OOS fields to the top-N keep results (TR-WALKFWD-SELECTIVE-1).
+
+    keep_n<=0 is a no-op (live default). Ranking uses composite_score already
+    on the results; this never mutates scores or status, so champion selection
+    is unchanged. Rows without variant_config are skipped.
+
+    Cycle 64 measured _run_walk_forward_split at ~0.93x a normal
+    _run_real_backtest (2 tickers, 1 variant, cached 5y AAPL+ABNB); enabling
+    walk_forward=True *inside* every _run_real_backtest call is ~1.93x.
+    Calling the split only for the already-ranked keep set after a sweep
+    therefore adds ~N extra backtest-equivalents instead of doubling the grid.
+
+    Returns the number of results that received a split.
+    """
+    if keep_n <= 0:
+        return 0
+    if split_fn is None:
+        split_fn = _run_walk_forward_split
+
+    candidates = [
+        r
+        for r in results
+        if r.get("status") == "keep" and isinstance(r.get("variant_config"), dict)
+    ]
+    candidates.sort(key=lambda r: r.get("composite_score") or 0.0, reverse=True)
+    applied = 0
+    for r in candidates[:keep_n]:
+        try:
+            wf = split_fn(r["variant_config"], hist_data)
+        except Exception:
+            _logger.error(
+                "Selective walk-forward failed for run_id=%s",
+                r.get("run_id"),
+                exc_info=True,
+            )
+            continue
+        r["is_sharpe"] = wf.get("is_sharpe")
+        r["oos_sharpe"] = wf.get("oos_sharpe")
+        r["is_oos_ratio"] = wf.get("is_oos_ratio")
+        applied += 1
+    return applied
+
+
 def _bootstrap_stress_test(
-    trades: List[Dict[str, Any]], n_resamples: int = 500, seed: int = 42
-) -> Dict[str, Any]:
+    trades: list[dict[str, Any]], n_resamples: int = 500, seed: int = 42
+) -> dict[str, Any]:
     """Post-hoc robustness check via trade-P&L reshuffling — no backtest re-run
     needed (T-TRADER-BOOTSTRAP-1).
 
@@ -406,8 +793,8 @@ def _bootstrap_stress_test(
 
     rng = random.Random(seed)
     n = len(pnls)
-    terminal_returns: List[float] = []
-    max_drawdowns: List[float] = []
+    terminal_returns: list[float] = []
+    max_drawdowns: list[float] = []
     for _ in range(n_resamples):
         equity = SIMULATED_CAPITAL
         peak = equity
@@ -434,8 +821,8 @@ def _bootstrap_stress_test(
 
 
 def _run_real_backtest(
-    variant_config: Dict, market_data: Dict, run_id: str, walk_forward: bool = False
-) -> Dict[str, Any]:
+    variant_config: dict, market_data: dict, run_id: str, walk_forward: bool = False
+) -> dict[str, Any]:
     """Run a real backtest using the Backtester class.
 
     walk_forward=True additionally runs the anchored train/test split
@@ -467,6 +854,8 @@ def _run_real_backtest(
         position_size_adjustment = changes.get("position_size_adjustment", "equal")
         dynamic_allocation = changes.get("dynamic_allocation", "equal")
         growth_base = float(changes.get("growth_base", 1.0))
+        reserve_pct = float(changes.get("reserve_pct", 0.20))
+        max_hold_days = int(changes.get("max_hold_days", 0))
         backtester = Backtester(
             strategy=strategy,
             dry_run=True,
@@ -474,6 +863,8 @@ def _run_real_backtest(
             position_size_adjustment=position_size_adjustment,
             dynamic_allocation=dynamic_allocation,
             growth_base=growth_base,
+            reserve_pct=reserve_pct,
+            max_hold_days=max_hold_days,
         )
         result = backtester.run(hist_data)
         
@@ -503,6 +894,13 @@ def _run_real_backtest(
             metrics.get("avg_trade_duration", 0.0),
         )
         trade_profile = compute_trade_profile(trades)
+        try:
+            pf_snr = compute_windowed_pf_snr_both(trades)
+        except Exception:
+            _logger.error(
+                "windowed PF SNR failed for run_id=%s", run_id, exc_info=True
+            )
+            pf_snr = compute_windowed_pf_snr_both([])
 
         # Bootstrap stress test (T-TRADER-BOOTSTRAP-1): always run when trades
         # exist — cheap, pure resampling of the trade list already computed
@@ -541,6 +939,11 @@ def _run_real_backtest(
             "equity_timestamps": equity_timestamps,
             "trades": trades,
             "trade_profile": trade_profile,
+            # TR-RELIABILITY-CV-1: diagnostic only. Not multiplied into
+            # composite_score (monthly vs quarterly combo still open).
+            "pf_snr": pf_snr,
+            "pf_snr_monthly": (pf_snr.get("monthly") or {}).get("snr"),
+            "pf_snr_quarterly": (pf_snr.get("quarterly") or {}).get("snr"),
             "variant_config": variant_config,
             "status": "completed",
             **bootstrap,
@@ -558,13 +961,13 @@ def _run_real_backtest(
             "traceback": traceback.format_exc()
         }
 
-def _hash_params(params: Dict) -> str:
+def _hash_params(params: dict) -> str:
     """Create a short hash of parameters for identification."""
     param_str = json.dumps(params, sort_keys=True)
     return hashlib.md5(param_str.encode()).hexdigest()[:8]
 
 
-def _compute_per_symbol_scores(trades: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def _compute_per_symbol_scores(trades: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Compute per-symbol trade statistics from a portfolio backtest's trades list.
 
     Groups sell trades by symbol and computes win_rate, profit_factor, and net_pnl
@@ -582,7 +985,7 @@ def _compute_per_symbol_scores(trades: List[Dict[str, Any]]) -> Dict[str, Dict[s
     if not trades:
         return {}
 
-    symbol_pnls: Dict[str, List[float]] = {}
+    symbol_pnls: dict[str, list[float]] = {}
     for trade in trades:
         if trade.get("action") != "sell":
             continue
@@ -591,7 +994,7 @@ def _compute_per_symbol_scores(trades: List[Dict[str, Any]]) -> Dict[str, Dict[s
             continue
         symbol_pnls.setdefault(sym, []).append(float(trade.get("pnl", 0.0)))
 
-    per_sym: Dict[str, Dict[str, Any]] = {}
+    per_sym: dict[str, dict[str, Any]] = {}
     for symbol, pnls in symbol_pnls.items():
         if not pnls:
             continue
@@ -617,11 +1020,11 @@ def _compute_per_symbol_scores(trades: List[Dict[str, Any]]) -> Dict[str, Dict[s
 # ======================= BACKTEST WRAPPER WITH TIMEOUT =======================
 
 def run_backtest_with_timeout(
-    variant_config: Dict,
-    market_data: Dict,
+    variant_config: dict,
+    market_data: dict,
     run_id: str,
     timeout: int = BACKTEST_TIMEOUT_SECONDS
-) -> Tuple[Dict[str, Any], bool]:
+) -> tuple[dict[str, Any], bool]:
     """Run real backtest with a fixed time budget."""
     from concurrent.futures import TimeoutError
     
@@ -639,6 +1042,249 @@ def run_backtest_with_timeout(
                 "status": "timeout",
                 "error": f"Backtest exceeded {timeout}s timeout"
             }, False
+
+
+# ======================= PARALLEL BACKTEST WORKERS (T-TRADER-BT-PARALLEL-1) =======================
+
+BT_WORKERS_ENV = "WALDO_TRADER_BT_WORKERS"
+_DEFAULT_BT_WORKERS = 5
+
+
+def get_bt_workers() -> int:
+    """Number of backtest worker processes for a Phase 5 sweep.
+
+    Reads WALDO_TRADER_BT_WORKERS (default 5).  1 keeps the original serial
+    in-process path, which the existing tests and any debugging session rely
+    on.  A malformed or non-positive value falls back to the default with a
+    logged warning rather than silently serializing a Sunday run.
+    """
+    import os
+
+    raw = os.environ.get(BT_WORKERS_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_BT_WORKERS
+    try:
+        value = int(raw)
+    except ValueError:
+        _logger.warning(
+            "%s=%r is not an integer; using default %d", BT_WORKERS_ENV, raw, _DEFAULT_BT_WORKERS
+        )
+        return _DEFAULT_BT_WORKERS
+    if value < 1:
+        _logger.warning(
+            "%s=%d is below 1; using default %d", BT_WORKERS_ENV, value, _DEFAULT_BT_WORKERS
+        )
+        return _DEFAULT_BT_WORKERS
+    return value
+
+
+# Market data lives in a module global inside each worker process, set once by
+# the pool initializer, so a task submission carries only (variant, run_id,
+# timeout) instead of re-pickling the whole 35-symbol universe per backtest.
+_WORKER_MARKET_DATA: dict = {}
+
+
+def _bt_worker_init(market_data: dict) -> None:
+    """ProcessPoolExecutor initializer: stash the parent's market data."""
+    global _WORKER_MARKET_DATA
+    _WORKER_MARKET_DATA = market_data
+
+
+def _bt_worker_run(
+    variant_config: dict, run_id: str, timeout: int
+) -> tuple[dict[str, Any], bool, float]:
+    """Run one backtest inside a worker process.
+
+    Goes through run_backtest_with_timeout, so the per-backtest
+    ThreadPoolExecutor(max_workers=1) timeout wrapper is exercised inside the
+    worker exactly as it is in the serial path.  Returns
+    (result, completed, elapsed_seconds); everything else (status, scoring,
+    file writes) happens in the parent.
+    """
+    start = time.time()
+    result, completed = run_backtest_with_timeout(
+        variant_config, _WORKER_MARKET_DATA, run_id, timeout=timeout
+    )
+    return result, completed, time.time() - start
+
+
+def _bt_mp_context():
+    """Fork where available: workers inherit the parent's already-compiled numba state.
+
+    scheduled_research.py runs a single-threaded numba warmup before Phase 5
+    (TR-CRON-FIX-1); fork children inherit that compiled state instead of
+    racing a first JIT compile across N fresh interpreters, which is the
+    suspected cause of the earlier Sunday segfaults.
+    """
+    import multiprocessing
+
+    try:
+        return multiprocessing.get_context("fork")
+    except ValueError:
+        return multiprocessing.get_context()
+
+
+# ======================= LIVE CHAMPION ELECTION =======================
+#
+# Michael decided 2026-10-10: each strategy family tracks its own best (the
+# intra champion files, current_champion_{family}.json), then the champions are
+# sorted and the best one is deployed. Replaces the older "beat whoever is
+# live" gate (two-bar: intra best AND live score), which let a stale, inflated
+# pre-Laplace momentum score keep a stronger meta champion off the live file.
+
+# Families that hold an intra champion file. Order is the tie-break order after
+# the incumbent: newest scoring contract first.
+ELECTION_FAMILIES: tuple[str, ...] = ("meta", "momentum", "mean_reversion")
+
+
+def _emit_live_promotion(champion_data: dict) -> None:
+    """Ops event + sparse HMAC lifecycle seal for a live (current_champion.json) write."""
+    try:
+        emit_event(
+            "PROMOTE_OK",
+            job="research_loop",
+            severity="INFO",
+            message=f"champion promoted {champion_data.get('version')}",
+            champion=champion_data.get("version"),
+            run_id=champion_data.get("run_id"),
+            metrics={
+                "strategy": champion_data.get("strategy"),
+                "composite_score": champion_data.get("composite_score"),
+                "sharpe": champion_data.get("sharpe"),
+            },
+        )
+    except Exception:
+        _logger.error("PROMOTE_OK event emit failed", exc_info=True)
+    try:
+        from security.lifecycle import try_append_lifecycle
+        try_append_lifecycle(
+            "STRATEGY_PROMOTED",
+            {
+                "version": champion_data.get("version"),
+                "strategy": champion_data.get("strategy"),
+                "run_id": champion_data.get("run_id"),
+                "composite_score": champion_data.get("composite_score"),
+                "sharpe": champion_data.get("sharpe"),
+            },
+            job="research_loop",
+        )
+    except Exception:
+        _logger.error("STRATEGY_PROMOTED lifecycle append failed", exc_info=True)
+
+
+def elect_live_champion(
+    results_dir: Path | str | None = None,
+    promote_only: str | None = None,
+    job: str = "research_loop",
+) -> dict[str, Any]:
+    """Pick the live champion from the intra champion files and write it if it changed.
+
+    Reads current_champion_{momentum,mean_reversion,meta}.json under results_dir,
+    drops any file whose champion_generation does not match
+    strategies.champion_generation.FAMILY_GENERATION (its score is from an older
+    scoring contract and is not comparable), and elects the highest
+    composite_score. Stored champions are never re-scored. Ties go to the
+    incumbent (the family whose run_id is already live), then to ELECTION_FAMILIES
+    order. current_champion.json is rewritten only when the winner's run_id
+    differs from the live run_id; the unchanged path emits PROMOTE_SKIP and
+    leaves the file untouched. A --promote-only pin (arg or
+    WALDO_TRADER_PROMOTE_ONLY) restricts the field to that family.
+
+    Returns {"promoted": bool, "winner": champion_id/run_id dict or None,
+    "candidates": [...], "excluded": [...]}.
+    """
+    results_path = Path(results_dir) if results_dir is not None else Path("results")
+    live_file = results_path / "current_champion.json"
+    pin = canonical_family(promote_only) if promote_only else env_promote_only()
+
+    live_run_id = None
+    if live_file.exists():
+        try:
+            live_run_id = json.loads(live_file.read_text()).get("run_id")
+        except Exception:
+            _logger.error(
+                "Election: could not read live champion %s; treating as no incumbent",
+                live_file,
+                exc_info=True,
+            )
+
+    candidates: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    for family in ELECTION_FAMILIES:
+        if pin and family != pin:
+            excluded.append({"family": family, "reason": f"promote-only pin={pin}"})
+            continue
+        path = results_path / f"current_champion_{family}.json"
+        if not path.exists():
+            excluded.append({"family": family, "reason": "no intra champion file"})
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            _logger.error("Election: unreadable %s; skipped", path, exc_info=True)
+            excluded.append({"family": family, "reason": "unreadable file"})
+            continue
+        if not _generations_match(data, family):
+            reason = (
+                f"champion_generation {_stored_generation(data)} != "
+                f"code {_code_generation(family)}"
+            )
+            print(f"[ELECT] {family} excluded: {reason} (incomparable score)")
+            excluded.append({"family": family, "reason": reason})
+            continue
+        score = data.get("composite_score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            excluded.append({"family": family, "reason": "no numeric composite_score"})
+            continue
+        candidates.append({
+            "family": family,
+            "score": float(score),
+            "run_id": data.get("run_id"),
+            "champion_id": data.get("champion_id"),
+            "data": data,
+        })
+
+    summary = [
+        {k: c[k] for k in ("family", "score", "run_id", "champion_id")}
+        for c in candidates
+    ]
+    if not candidates:
+        print("[ELECT] no eligible intra champions; live champion unchanged")
+        emit_event(
+            "PROMOTE_SKIP", job=job, severity="INFO",
+            message="election: no eligible intra champions",
+        )
+        return {"promoted": False, "winner": None, "candidates": summary, "excluded": excluded}
+
+    # Highest score; ties: incumbent first, then ELECTION_FAMILIES order
+    # (candidates are already in that order and max() keeps the first maximum).
+    top = max(c["score"] for c in candidates)
+    tied = [c for c in candidates if c["score"] == top]
+    winner = next((c for c in tied if c["run_id"] == live_run_id), tied[0])
+    winner_info = {k: winner[k] for k in ("family", "score", "run_id", "champion_id")}
+    print(
+        f"[ELECT] winner {winner['family']} score={winner['score']:.4f} "
+        f"run_id={winner['run_id']} from "
+        + ", ".join(f"{c['family']}={c['score']:.4f}" for c in candidates)
+    )
+
+    if winner["run_id"] == live_run_id:
+        print("[ELECT] winner is already live; current_champion.json not rewritten")
+        emit_event(
+            "PROMOTE_SKIP", job=job, severity="INFO",
+            message="election: winner already live",
+            run_id=winner["run_id"],
+            metrics={"strategy": winner["family"], "composite_score": winner["score"]},
+        )
+        return {"promoted": False, "winner": winner_info, "candidates": summary, "excluded": excluded}
+
+    champion_data = dict(winner["data"])
+    champion_data["last_updated"] = datetime.now().isoformat()
+    with open(live_file, "w") as fh:
+        json.dump(champion_data, fh, indent=2)
+    print(f"[ELECT] Champion updated: {live_file}")
+    _emit_live_promotion(champion_data)
+    return {"promoted": True, "winner": winner_info, "candidates": summary, "excluded": excluded}
 
 
 # ======================= RESEARCH LOOP =======================
@@ -662,9 +1308,20 @@ class ResearchLoop:
     # explore/exploit trimmed from 10/30 to keep total backtests (schedule x
     # variants) within reach of consumer-grade hardware. --runs/--max-runs do
     # NOT affect run() any more; they still apply to run_meta()/run_per_candidate().
+    #
+    # T-TRADER-RUNS-24-1: one 24-run schedule per strategy (1 + 8 + 15), seeded
+    # from the strategy's own intra champion instead of looping the 10 seed
+    # variant files (was 10 x 16 = 160 backtests for momentum/mean_reversion).
+    # The preserve slot only runs when the champion's validity key no longer
+    # matches (see _resolve_champion_bar); otherwise the sweep is 8 + 15.
     _PRESERVE_RUNS = 1
-    _EXPLORE_RUNS = 5
-    _EXPLOIT_RUNS = 10
+    _EXPLORE_RUNS = 8
+    _EXPLOIT_RUNS = 15
+
+    # Old per-seed schedule, used only by run(reseed=True) / `--reseed`.
+    _RESEED_PRESERVE_RUNS = 1
+    _RESEED_EXPLORE_RUNS = 5
+    _RESEED_EXPLOIT_RUNS = 10
 
     def __init__(
         self,
@@ -674,12 +1331,23 @@ class ResearchLoop:
         output_dir: Path = RESULTS_DIR,
         max_runs: int = _DEFAULT_MAX_RUNS,
         max_grid_variants: int = _DEFAULT_MAX_GRID,
+        walk_forward_keep_n: int = 0,
+        reset_intra: bool | None = None,
+        promote_only: str | None = None,
     ):
         self.strategy_name = strategy_name
         self._max_grid_variants = max_grid_variants
         self.champion_threshold = champion_threshold
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True, parents=True)
+        self.reset_intra = env_reset_intra() if reset_intra is None else bool(reset_intra)
+        pin = env_promote_only() if promote_only is None else promote_only
+        self.promote_only = canonical_family(pin) if pin else None
+        # TR-WALKFWD-SELECTIVE-1: 0 = off (live default). When >0, after the
+        # sweep's percentile keep/relabel, run _run_walk_forward_split on the
+        # top-N keep candidates only. Does not flip walk_forward=True on
+        # _run_real_backtest (that would ~2x every iteration).
+        self.walk_forward_keep_n = max(0, int(walk_forward_keep_n))
 
         # Cap runs to prevent duration creep from high --runs values
         if runs > max_runs:
@@ -693,8 +1361,8 @@ class ResearchLoop:
 
         # State
         self.champion_score = self._load_champion_score()
-        self.run_history: List[Dict] = []
-        self.market_data: Dict = {}
+        self.run_history: list[dict] = []
+        self.market_data: dict = {}
 
         # Timestamp for this research session
         self.session_id = datetime.now().strftime("%Y%m%d")
@@ -704,6 +1372,9 @@ class ResearchLoop:
 
         # Adaptive mutation bounds — loaded from disk, updated each sweep
         self.exploit_scale, self.explore_scale = self._load_mutation_bounds()
+        # Pairwise candidate-diversity guard config + per-sweep state
+        self._candidate_min_distance = self._load_candidate_distance_threshold()
+        self._reset_sweep_candidates()
         
     def _load_champion_score(self) -> float:
         """Load the current champion's composite score.
@@ -730,7 +1401,7 @@ class ResearchLoop:
                 )
         return 1.0  # Default baseline
 
-    def _load_champion_meta_config(self, champion_file: Optional[Path] = None) -> Optional[Dict]:
+    def _load_champion_meta_config(self, champion_file: Path | None = None) -> dict | None:
         """Load TR-4 meta_config genome from a champion file (or legacy wrap).
 
         Defaults to the inter-strategy live file (current_champion.json);
@@ -756,10 +1427,10 @@ class ResearchLoop:
 
     def _mutate_meta_config_for_run(
         self,
-        base_meta: Dict,
+        base_meta: dict,
         iteration: int,
         mode: str,
-    ) -> Dict:
+    ) -> dict:
         """Mutate a meta-config genome (TR-4) using exploit/explore/preserve scales."""
         import random
 
@@ -773,7 +1444,7 @@ class ResearchLoop:
         rng = random.Random(seed & 0xFFFFFFFF)
         return mutate_meta_config(base_meta, scale=scale, rng=rng, mode=mode)
 
-    def run_meta(self) -> Dict[str, Any]:
+    def run_meta(self) -> dict[str, Any]:
         """
         TR-4: Evolve meta-config against portfolio composite score.
 
@@ -789,20 +1460,37 @@ class ResearchLoop:
             variant_from_meta_config,
         )
 
-        schedule = (
+        full = (
             ["preserve"] * self._PRESERVE_RUNS
             + ["explore"] * self._EXPLORE_RUNS
             + ["exploit"] * self._EXPLOIT_RUNS
         )
 
+        # T-TRADER-RUNS-24-1: same validity-keyed bar as run(). Key match: the
+        # stored score is the bar and the preserve slot is skipped. Mismatch:
+        # the champion genome runs unchanged first; its fresh score is the bar.
+        intra_meta_file = self._intra_champion_file(strategy="meta")
+        champion_meta_cfg = self._load_champion_meta_config(champion_file=intra_meta_file)
+        validity_key: dict[str, Any] | None = None
+        stored_bar: float | None = None
+        preserve_first = False
+        if champion_meta_cfg is None or self.reset_intra:
+            schedule = full  # bootstrap / --reset-intra: legacy bar, preserve in-sweep
+        else:
+            validity_key = self._validity_key("meta")
+            stored_bar, preserve_first = self._resolve_champion_bar("meta", validity_key)
+            schedule = [m for m in full if m != "preserve"]
+        n_scheduled = len(schedule) + (self._PRESERVE_RUNS if preserve_first else 0)
+
         print(f"\n{'='*60}")
         print("RESEARCH LOOP — TR-4 Meta-Config Evolution")
         print(f"Champion Score: {self.champion_score:.3f}")
         print(
-            f"Total Iterations: {len(schedule)}  "
-            f"(preserve={self._PRESERVE_RUNS}, explore={self._EXPLORE_RUNS}, exploit={self._EXPLOIT_RUNS})"
+            f"Total Iterations: {n_scheduled}  "
+            f"(preserve={schedule.count('preserve') + (self._PRESERVE_RUNS if preserve_first else 0)}, "
+            f"explore={schedule.count('explore')}, exploit={schedule.count('exploit')})"
         )
-        if self.runs != len(schedule):
+        if self.runs != n_scheduled:
             print(f"  Note: --runs={self.runs} is ignored by run_meta() — iteration count is fixed by the schedule above.")
         print(f"{'='*60}\n")
 
@@ -823,31 +1511,41 @@ class ResearchLoop:
         # Intra-strategy: meta grows from its OWN best-ever genome, not from
         # whatever strategy currently happens to be live (which may not even
         # be a meta champion — see _intra_champion_file docstring).
-        intra_meta_file = self._intra_champion_file(strategy="meta")
-        intra_champion_score = self._load_intra_champion_score(strategy="meta")
-        base_meta = self._load_champion_meta_config(champion_file=intra_meta_file) or default_meta_config()
+        if validity_key is None:
+            intra_champion_score = self._load_intra_champion_score(strategy="meta")
+        elif preserve_first:
+            intra_champion_score = float("inf")  # bar unknown until the preserve run below
+        else:
+            intra_champion_score = stored_bar if stored_bar is not None else 0.0
+        base_meta = champion_meta_cfg or default_meta_config()
         live_meta = normalize_meta_config(base_meta)
         run_best_score = intra_champion_score
 
-        # Inter-strategy: the cross-family live score, tracked separately so
-        # promotion to current_champion.json only happens when meta beats
-        # whichever strategy is currently live, same "one at a time" rule as run().
-        inter_champion_score = self.champion_score
+        # Live promotion is not decided here: scheduled_research (or
+        # `research_loop.py --elect`) runs elect_live_champion() over the
+        # intra champion files after Phase 5.
 
-        all_results: List[Dict] = []
+        all_results: list[dict] = []
         keep_count = discard_count = crash_count = 0
 
-        for i, mode in enumerate(schedule):
+        def _meta_spec(i: int) -> dict:
+            mode = schedule[i]
             candidate_meta = self._mutate_meta_config_for_run(live_meta, i, mode)
             variant = variant_from_meta_config(
                 candidate_meta, name=f"meta_genome_{i}_{mode}"
             )
-            run_id = f"meta_{self.session_id}_{i}_{mode}"
+            return {"variant": variant, "meta_config": candidate_meta}
 
+        def _meta_record(i: int, spec: dict, run_id: str, result: dict | None, error: Exception | None) -> None:
+            """Parent-side keep/discard + persistence for one meta run (serial and pooled)."""
+            nonlocal live_meta, run_best_score
+            nonlocal keep_count, discard_count, crash_count
+            candidate_meta = spec["meta_config"]
+            variant = spec["variant"]
             try:
-                result = self._run_backtest_for_portfolio(
-                    self.market_data, variant, i + 1, "meta"
-                )
+                if error is not None:
+                    raise error
+                assert result is not None
                 # Ensure run_id / strategy identity for champion write
                 result["run_id"] = result.get("run_id") or run_id
                 result["strategy"] = "meta"
@@ -865,9 +1563,6 @@ class ResearchLoop:
                     run_best_score = score
                     live_meta = candidate_meta
                     self._update_intra_champion(result, strategy="meta")
-                    if score > inter_champion_score:
-                        self._update_champion(result)
-                        inter_champion_score = score
                 else:
                     result["status"] = "discard"
                     discard_count += 1
@@ -887,12 +1582,92 @@ class ResearchLoop:
                     }
                 )
 
+        # Key mismatch: run the champion genome unchanged FIRST, serially, so
+        # its fresh score is the bar before any candidate is judged.
+        if preserve_first:
+            assert validity_key is not None
+            print("\n--- Preserve (champion genome unchanged; stored score not authoritative) ---")
+            pres_variant = variant_from_meta_config(live_meta, name="meta_genome_preserve")
+            try:
+                pres = self._run_backtest_for_portfolio(self.market_data, pres_variant, 0, "meta")
+                pres_score = pres.get("composite_score")
+                if pres.get("status") in ("timeout", "crash", "error") or not isinstance(pres_score, (int, float)):
+                    raise RuntimeError(f"preserve backtest failed: {pres.get('error')}")
+                pres["run_id"] = pres.get("run_id") or f"meta_{self.session_id}_preserve"
+                pres["strategy"] = "meta"
+                pres["variant_config"] = pres_variant
+                pres["meta_config"] = live_meta
+                pres["status"] = "discard"
+                run_best_score = float(pres_score)
+                self._restamp_intra_champion(pres, validity_key, "meta")
+                discard_count += 1
+                all_results.append(pres)
+                self._save_json_result(pres)
+            except Exception as exc:
+                _logger.error(
+                    "Meta preserve run failed: %s; no bar this sweep, no promotion",
+                    exc, exc_info=True,
+                )
+                crash_count += 1
+                all_results.append(
+                    {
+                        "run_id": f"meta_{self.session_id}_preserve",
+                        "strategy": "meta",
+                        "status": "crash",
+                        "error": str(exc),
+                        "composite_score": 0.0,
+                    }
+                )
+
+        bt_workers = get_bt_workers()
+        if bt_workers <= 1:
+            for i, mode in enumerate(schedule):
+                spec = _meta_spec(i)
+                run_id = f"meta_{self.session_id}_{i}_{mode}"
+                try:
+                    result = self._run_backtest_for_portfolio(
+                        self.market_data, spec["variant"], i + 1, "meta"
+                    )
+                    _meta_record(i, spec, run_id, result, None)
+                except Exception as exc:
+                    _meta_record(i, spec, run_id, None, exc)
+        else:
+            print(f"Backtest workers: {bt_workers} (env {BT_WORKERS_ENV}; 1 = serial)")
+
+            def _run_id_for(spec: dict, pos: int) -> str:
+                return (
+                    f"portfolio_meta_{spec['variant'].get('name', 'unknown')}"
+                    f"_{pos + 1}_{uuid.uuid4().hex[:6]}"
+                )
+
+            def _no_pre_dispatch(spec: dict, run_id: str) -> None:
+                return None
+
+            def _on_result(pos, spec, run_id, result, completed, elapsed, rejected) -> None:
+                fallback_run_id = f"meta_{self.session_id}_{pos}_{schedule[pos]}"
+                try:
+                    result = self._finalize_portfolio_result(
+                        self.market_data, spec["variant"], "meta", result, completed, elapsed
+                    )
+                except Exception as exc:
+                    _meta_record(pos, spec, fallback_run_id, None, exc)
+                    return
+                _meta_record(pos, spec, fallback_run_id, result, None)
+
+            self._parallel_sweep(
+                len(schedule), _meta_spec, _run_id_for, _no_pre_dispatch, _on_result, bt_workers
+            )
+
         # Adaptive bounds: any keep this sweep counts as champion progress
         self._save_mutation_bounds(new_champion=bool(keep_count))
+
+        if run_best_score == float("inf"):  # preserve failed: no bar was ever set
+            run_best_score = 0.0
 
         summary = {
             "strategy": "meta",
             "total_runs": len(all_results),
+            "preserve_first": preserve_first,
             "keep_count": keep_count,
             "discard_count": discard_count,
             "crash_count": crash_count,
@@ -908,7 +1683,7 @@ class ResearchLoop:
         )
         return summary
 
-    def _load_champion_params(self) -> Optional[Dict]:
+    def _load_champion_params(self) -> dict | None:
         """Load the current champion's parameter dict for use as mutation base.
 
         Returns the 'params' dict from current_champion.json, or None if the
@@ -929,9 +1704,12 @@ class ResearchLoop:
     _EXPLORE_SCALE_DEFAULT = 0.50
     _SCALE_STEP = 0.05        # how much to grow/shrink each sweep
     _EXPLOIT_SCALE_MIN = 0.05
-    _EXPLOIT_SCALE_MAX = 0.50
+    # Maxima widened 2026-10-19: the pre-widening ceilings (0.50/1.00) could
+    # not escape a champion anchored in a degenerate corner — mutation only
+    # jiggled inside it. Explore now reaches ±150% and exploit ±65%.
+    _EXPLOIT_SCALE_MAX = 0.65
     _EXPLORE_SCALE_MIN = 0.20
-    _EXPLORE_SCALE_MAX = 1.00
+    _EXPLORE_SCALE_MAX = 1.50
 
     def _load_mutation_bounds(self) -> tuple[float, float]:
         """Load exploit/explore scales from disk; return defaults if not found."""
@@ -962,25 +1740,194 @@ class ResearchLoop:
 
         bounds_file = self.output_dir / "mutation_bounds.json"
         with open(bounds_file, "w") as f:
-            json.dump(
-                {"exploit_scale": round(self.exploit_scale, 4),
-                 "explore_scale": round(self.explore_scale, 4)},
-                f, indent=2,
-            )
+            payload: dict[str, float] = {
+                "exploit_scale": round(self.exploit_scale, 4),
+                "explore_scale": round(self.explore_scale, 4),
+            }
+            if self._candidate_min_distance is not None:
+                # Keep the operator-set diversity threshold across rewrites.
+                payload["candidate_min_distance"] = self._candidate_min_distance
+            json.dump(payload, f, indent=2)
         print(
             f"Mutation bounds updated ({'↓ new champion' if new_champion else '↑ no champion'}): "
             f"exploit=±{self.exploit_scale:.0%}  explore=±{self.explore_scale:.0%}"
         )
 
+    # ── Candidate-diversity guard (T-TRADER-MUTATION-DIVERSITY-1) ───────────
+    # The per-parameter guard inside _mutate_once only compares a value to its
+    # BASE.  Two candidates can both clear that and still land on nearly the
+    # same parameter set.  This guard compares each new candidate to every
+    # candidate already accepted in the same sweep and rerolls the whole
+    # candidate when it is too close to any of them.
+    _CANDIDATE_DISTANCE_DEFAULT = 0.05   # Michael 2026-10-21: "ship it with that 5%"
+    _CANDIDATE_REROLL_BUDGET = 8         # matches the per-parameter guard's 8 attempts
+    _CANDIDATE_DISTANCE_SCALE_FRACTION = 1 / 3  # fallback when a config narrows the scale
+
+    @staticmethod
+    def _mutation_seed(variant: dict, iteration: int, variant_idx: int) -> int:
+        """32-bit RNG seed for one (variant name, iteration, index) triple."""
+        name_hash = hash(variant.get("name", "")) & 0xFFFFFFFF
+        seed = name_hash ^ (iteration * 2_654_435_761) ^ (variant_idx * 97)
+        return seed & 0xFFFFFFFF
+
+    @staticmethod
+    def _candidate_distance(a: dict, b: dict) -> float | None:
+        """Mean absolute relative distance across the shared numeric parameters.
+
+        For each key present in both dicts with numeric (non-bool) values the
+        term is |a - b| / max(|a|, |b|), a symmetric relative difference in
+        [0, 2]; both values zero contribute 0.  The result is the mean of those
+        terms.  Returns None when the two share no numeric parameter, which
+        means they cannot be compared and are never treated as too close.
+        """
+        terms: list[float] = []
+        for k, av in a.items():
+            bv = b.get(k)
+            if isinstance(av, bool) or isinstance(bv, bool):
+                continue
+            if not isinstance(av, (int, float)) or not isinstance(bv, (int, float)):
+                continue
+            denom = max(abs(av), abs(bv))
+            terms.append(0.0 if denom == 0 else abs(av - bv) / denom)
+        return sum(terms) / len(terms) if terms else None
+
+    def _load_candidate_distance_threshold(self) -> float | None:
+        """Read the optional ``candidate_min_distance`` key from mutation_bounds.json."""
+        bounds_file = self.output_dir / "mutation_bounds.json"
+        if bounds_file.exists():
+            try:
+                with open(bounds_file) as f:
+                    raw = json.load(f).get("candidate_min_distance")
+                if raw is not None:
+                    return max(0.0, float(raw))
+            except Exception:
+                _logger.error("Could not read candidate_min_distance from %s", bounds_file,
+                              exc_info=True)
+        return None
+
+    def _effective_candidate_threshold(self, scale: float) -> float:
+        """Configured threshold, capped at a fraction of the active scale.
+
+        0 disables the guard.  At the default exploit scale (0.15) the cap is
+        0.05, equal to the default; near the 0.05 scale floor it falls to
+        ~0.017 so rerolls cannot exhaust against a narrow config.
+        """
+        configured = self._candidate_min_distance
+        if configured is None:
+            configured = self._CANDIDATE_DISTANCE_DEFAULT
+        if configured <= 0:
+            return 0.0
+        return min(configured, scale * self._CANDIDATE_DISTANCE_SCALE_FRACTION)
+
+    def _reset_sweep_candidates(self) -> None:
+        """Start a fresh candidate pool (called at the start of each strategy run)."""
+        self._sweep_candidates = []
+        self._reroll_counts = {}
+
     def _mutate_variant(
         self,
-        variant: Dict,
+        variant: dict,
         iteration: int,
         variant_idx: int,
-        champion_params: Optional[Dict],
+        champion_params: dict | None,
         mode: str,
-    ) -> Dict:
+        pool: "list[dict[str, Any]] | None" = None,
+    ) -> dict:
+        """Propose a mutated variant, rerolling candidates too close to accepted ones.
+
+        This is the PROPOSE half of propose/commit (T-TRADER-MUTATION-POOL-FIX-1):
+        it reads the accepted-candidate pool but never writes to it, so calling
+        it twice with the same inputs and the same pool returns the same
+        candidate.  That is what lets a speculative ``build(pos)`` and the
+        in-order ``build(pos)`` of the parallel sweep agree.  The sweep calls
+        ``_commit_candidate`` once per position, in order, after its result is
+        consumed.
+
+        ``pool`` is the accepted-candidate view as a list of ``changes`` dicts
+        for this strategy; None means the committed pool (_sweep_candidates).
+        Attempt 0 is the plain mutation; with the guard disabled (threshold 0)
+        or in preserve mode this is the only attempt and the result is
+        identical to _mutate_once.  Otherwise a candidate whose distance (see
+        _candidate_distance) to ANY pool entry is below the threshold is
+        rerolled up to _CANDIDATE_REROLL_BUDGET times, drawing on from the same
+        seeded RNG so the outcome stays reproducible.  On exhaustion the
+        attempt farthest from the pool is accepted and logged: no sweep slot is
+        ever dropped.  The reroll count is recorded in self._reroll_counts[name]
+        (a pure function of the inputs and the pool view) and surfaces in the
+        run's index row.
+        """
+        import random
+
+        if mode == "preserve":
+            return self._mutate_once(variant, iteration, variant_idx, champion_params, mode)
+
+        scale = self.exploit_scale if mode == "exploit" else self.explore_scale
+        threshold = self._effective_candidate_threshold(scale)
+        rng = random.Random(self._mutation_seed(variant, iteration, variant_idx))
+        strategy = variant.get("strategy", "")
+        if pool is None:
+            pool = [c["changes"] for c in self._sweep_candidates if c["strategy"] == strategy]
+
+        def _nearest(cand: dict) -> float:
+            dists = [d for d in (self._candidate_distance(cand["changes"], p) for p in pool)
+                     if d is not None]
+            return min(dists) if dists else float("inf")
+
+        best: dict | None = None
+        best_dist = -1.0
+        rerolls = 0
+        exhausted = False
+        for attempt in range(self._CANDIDATE_REROLL_BUDGET + 1):
+            mutated = self._mutate_once(variant, iteration, variant_idx, champion_params,
+                                        mode, rng=rng)
+            nearest = _nearest(mutated) if threshold > 0 else float("inf")
+            if nearest >= threshold:
+                best, best_dist, rerolls = mutated, nearest, attempt
+                break
+            if nearest > best_dist:
+                best, best_dist = mutated, nearest
+            if attempt == self._CANDIDATE_REROLL_BUDGET:
+                rerolls = attempt
+                exhausted = True
+        assert best is not None
+        if exhausted:
+            _logger.warning(
+                "Candidate-diversity reroll budget exhausted for %s (mode=%s, threshold=%.4f, "
+                "nearest=%.4f); accepting best-effort candidate",
+                best.get("name"), mode, threshold, best_dist,
+            )
+        self._reroll_counts[best["name"]] = rerolls
+        return best
+
+    def _commit_candidate(self, mutated: dict[str, Any]) -> None:
+        """COMMIT half: add an accepted candidate to the sweep pool.
+
+        Called once per sweep position, in order, after that position's result
+        is consumed (serial and pooled alike), so every position proposes
+        against the same pool regardless of worker count.  Preserve candidates
+        are never proposed through the guard (no reroll entry) and stay out.
+        """
+        if mutated.get("name") not in self._reroll_counts:
+            return
+        self._sweep_candidates.append(
+            {"strategy": mutated.get("strategy", ""), "changes": mutated["changes"]}
+        )
+
+    def _mutate_once(
+        self,
+        variant: dict,
+        iteration: int,
+        variant_idx: int,
+        champion_params: dict | None,
+        mode: str,
+        rng: "random.Random | None" = None,
+    ) -> dict:
         """Return a deep-copied variant with mutated numeric parameters.
+
+        One mutation attempt.  _mutate_variant wraps this with the pairwise
+        candidate-diversity guard and passes a shared ``rng`` so rerolls
+        continue the same deterministic draw sequence; with ``rng=None`` the
+        seed is derived here exactly as it always was.
 
         Three modes implement an evolutionary parameter search:
 
@@ -1027,9 +1974,8 @@ class ResearchLoop:
             # Use a large prime multiplier for iteration so small iteration deltas
             # (e.g. 2→3→4) produce well-separated seeds and avoid accidental
             # post-floor collisions across consecutive exploit iterations.
-            name_hash = hash(variant.get("name", "")) & 0xFFFFFFFF
-            seed = name_hash ^ (iteration * 2_654_435_761) ^ (variant_idx * 97)
-            rng = random.Random(seed & 0xFFFFFFFF)
+            if rng is None:
+                rng = random.Random(self._mutation_seed(variant, iteration, variant_idx))
 
             # Momentum floors (used inside the dedup loop so post-clamp values
             # are compared — prevents floor-induced collapse to the same value)
@@ -1074,8 +2020,25 @@ class ResearchLoop:
                                 clamped = max(self._BB_STD_FLOOR, clamped)
                             elif k == "keltner_ema_period":
                                 clamped = max(self._KELTNER_EMA_PERIOD_FLOOR, int(clamped))
-                            elif k == "keltner_mult":
-                                clamped = max(self._KELTNER_MULT_FLOOR, clamped)
+                            elif k == "scale_in_pct":
+                                clamped = min(max(1.0, clamped), 10.0)
+                            elif k == "scale_in_fraction":
+                                clamped = min(max(0.1, clamped), 0.5)
+                            elif k == "max_scales":
+                                clamped = min(max(1, int(clamped)), 5)
+                            elif k == "scale_out_pct":
+                                clamped = min(max(1.0, clamped), 10.0)
+                            elif k == "scale_out_fraction":
+                                clamped = min(max(0.25, clamped), 1.0)
+                        # ── Cross-strategy backtester knobs (TR-EVOLVE-PARAMS-1) ──
+                        # Apply regardless of strategy family — they govern
+                        # Backtester behaviour, not strategy indicator params.
+                        if k == "reserve_pct":
+                            clamped = min(max(0.05, clamped), 0.50)
+                        elif k == "max_hold_days":
+                            clamped = int(min(max(5, clamped), 120))
+                        elif k == "candidate_score_threshold":
+                            clamped = min(max(0.0, clamped), 1.0)
                         if base_val == 0:
                             break  # can't meaningfully dedup against zero
                         if abs(clamped - base_val) / abs(base_val) >= 0.05:
@@ -1094,6 +2057,8 @@ class ResearchLoop:
         if strategy == "momentum":
             if "min_momentum" in changes:
                 changes["min_momentum"] = max(1.02, changes["min_momentum"])
+            if "min_momentum_period" in changes:
+                changes["min_momentum_period"] = max(1, int(changes["min_momentum_period"]))
             if "exit_cooldown_days" in changes:
                 # int floor of 3 days prevents whipsaw-driven trade explosion
                 changes["exit_cooldown_days"] = max(3, int(changes["exit_cooldown_days"]))
@@ -1119,6 +2084,15 @@ class ResearchLoop:
                 changes["bb_length"] = max(self._BB_LENGTH_FLOOR, int(changes["bb_length"]))
             if "bb_std" in changes:
                 changes["bb_std"] = max(self._BB_STD_FLOOR, changes["bb_std"])
+            # RSI oversold floor (2026-10-19): values below ~10 mean "buy only
+            # in crashes" — the 2026-10-18 election winner (rsi_oversold=3)
+            # produced a 34-trade book with $4.13 total losses and a PF of
+            # 1619 that dominated the composite. Momentum got the same
+            # treatment via the min_momentum floor for the same reason.
+            if "rsi_oversold" in changes:
+                changes["rsi_oversold"] = max(
+                    self._RSI_OVERSOLD_FLOOR, int(changes["rsi_oversold"])
+                )
             # Keltner equivalents — only meaningful on band_type="keltner"
             # variants, but harmless to apply unconditionally (Bollinger
             # variants don't carry these keys, so the `in changes` guard
@@ -1129,6 +2103,18 @@ class ResearchLoop:
                 )
             if "keltner_mult" in changes:
                 changes["keltner_mult"] = max(self._KELTNER_MULT_FLOOR, changes["keltner_mult"])
+            # Scaling in/out floors/ceilings (TR-MEANREV-SCALE-1) — same
+            # final-enforcement pattern as bb_length/bb_std/keltner_mult above.
+            if "scale_in_pct" in changes:
+                changes["scale_in_pct"] = min(max(1.0, changes["scale_in_pct"]), 10.0)
+            if "scale_in_fraction" in changes:
+                changes["scale_in_fraction"] = min(max(0.1, changes["scale_in_fraction"]), 0.5)
+            if "max_scales" in changes:
+                changes["max_scales"] = min(max(1, int(changes["max_scales"])), 5)
+            if "scale_out_pct" in changes:
+                changes["scale_out_pct"] = min(max(1.0, changes["scale_out_pct"]), 10.0)
+            if "scale_out_fraction" in changes:
+                changes["scale_out_fraction"] = min(max(0.25, changes["scale_out_fraction"]), 1.0)
 
         mutated["name"] = f"{variant.get('name', 'variant')}_{iteration}"
         return mutated
@@ -1173,7 +2159,7 @@ class ResearchLoop:
 
         return 200  # Hard cap fallback
 
-    def _extract_trade_counts_from_json(self) -> List[int]:
+    def _extract_trade_counts_from_json(self) -> list[int]:
         """
         Extract num_trades from recent JSON result files.
 
@@ -1204,7 +2190,7 @@ class ResearchLoop:
     
     # ── TR-F6: Research meta-params ──────────────────────────────────────────
 
-    def _extract_meta_params(self, variants: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _extract_meta_params(self, variants: list[dict[str, Any]]) -> dict[str, Any]:
         """Read focus_strategy and min_improvement from variant changes dicts.
 
         Scans all variants in order and returns the first non-default value found
@@ -1236,7 +2222,7 @@ class ResearchLoop:
 
         return {"focus_strategy": focus_strategy, "min_improvement": min_improvement}
 
-    def _historical_scores_by_hash(self) -> Dict[str, List[float]]:
+    def _historical_scores_by_hash(self) -> dict[str, list[float]]:
         """Read composite scores from per-session JSONL index files grouped by params_hash.
 
         Scans all index_*.jsonl files in output_dir (last 20 by mtime to bound I/O).
@@ -1252,7 +2238,7 @@ class ResearchLoop:
             reverse=True,
         )[:20]
 
-        scores_by_hash: Dict[str, List[float]] = {}
+        scores_by_hash: dict[str, list[float]] = {}
 
         for index_file in index_files:
             try:
@@ -1295,8 +2281,8 @@ class ResearchLoop:
         return scores_by_hash
 
     def _apply_focus_strategy(
-        self, variants: List[Dict[str, Any]], focus_strategy: str
-    ) -> List[Dict[str, Any]]:
+        self, variants: list[dict[str, Any]], focus_strategy: str
+    ) -> list[dict[str, Any]]:
         """Reorder variants according to focus_strategy.
 
         "all" (default) — round-robin; returns variants unchanged.
@@ -1322,7 +2308,7 @@ class ResearchLoop:
             return list(variants)
 
         if focus_strategy != "high_variance":
-            _logger.warn(
+            _logger.warning(
                 f"Unknown focus_strategy {focus_strategy!r} — falling back to 'all'"
             )
             return list(variants)
@@ -1330,7 +2316,7 @@ class ResearchLoop:
         # Build hash → params_hash map for each variant so we can look up history.
         scores_map = self._historical_scores_by_hash()
 
-        def _variance(v: Dict[str, Any]) -> float:
+        def _variance(v: dict[str, Any]) -> float:
             ph = _hash_params(v.get("changes", {}))
             scores = scores_map.get(ph, [])
             if len(scores) < 2:
@@ -1345,7 +2331,7 @@ class ResearchLoop:
         )
         return sorted_variants
 
-    def _load_variants(self) -> List[Dict]:
+    def _load_variants(self) -> list[dict]:
         """Load all strategy variants for the specified strategy.
 
         Filtering uses the explicit 'strategy' field in each variant JSON.
@@ -1435,7 +2421,7 @@ class ResearchLoop:
 
         return variants
     
-    def _create_default_variants(self) -> List[Dict]:
+    def _create_default_variants(self) -> list[dict]:
         """Create default variants for testing when no variant files exist.
 
         Generates a strategy-appropriate parameter grid.  Each grid uses axes
@@ -1512,7 +2498,21 @@ class ResearchLoop:
 
         return variants
     
-    def _load_market_data(self) -> Dict:
+    def _load_screener_scores(self) -> dict[str, float]:
+        """Load screener stability scores from trend_candidates.json."""
+        from pathlib import Path
+        trend_file = Path(__file__).resolve().parent / "waldotrader_data" / "trend_candidates.json"
+        if not trend_file.exists():
+            return {}
+        try:
+            import json
+            with trend_file.open() as fh:
+                data = json.load(fh)
+            return {c["symbol"]: float(c.get("score", 0.0)) for c in data.get("candidates", [])}
+        except Exception:
+            return {}
+
+    def _load_market_data(self) -> dict:
         """Load market data for backtesting.
 
         Prefers screener + trend_finder JSON universe (``load_screened_tickers``).
@@ -1522,20 +2522,30 @@ class ResearchLoop:
         if not self.market_data:
             print("Loading market data...")
             self.market_data = {}
-            try:
-                growth, stable = load_screened_tickers()
-                print(
-                    f"  Universe from screener/trend: "
-                    f"{len(growth)} growth + {len(stable)} stable"
-                )
-            except Exception:
-                _logger.error(
-                    "load_screened_tickers failed — using GROWTH/STABLE constants",
-                    exc_info=True,
-                )
-                growth, stable = list(GROWTH_TICKERS), list(STABLE_TICKERS)
-            tickers = list(dict.fromkeys([*growth, *stable]))  # stable order, dedupe
-            self.market_data.update(download_data(tickers))
+            all_tickers = self._screened_ticker_list()  # stable order, dedupe
+            tickers = list(all_tickers)
+            # ── Candidate score filter (TR-EVOLVE-PARAMS-1) ──
+            # When a variant sets candidate_score_threshold > 0, only trade
+            # tickers above the screener's stability score, filtering before
+            # download so low-quality tickers never reach the backtester.
+            if hasattr(self, "_active_candidate_threshold") and self._active_candidate_threshold > 0:
+                score_map = self._load_screener_scores()
+                if score_map:
+                    before = len(tickers)
+                    tickers = [t for t in tickers if score_map.get(t, 0.0) >= self._active_candidate_threshold]
+                    after = len(tickers)
+                    if after < before:
+                        print(f"  Candidate score filter ({self._active_candidate_threshold:.2f}): {before} → {after} tickers")
+                    if not tickers:
+                        print("  WARNING: all tickers filtered out by candidate_score_threshold — using unfiltered list")
+                        tickers = list(all_tickers)
+
+            # full/screened universe: cache only. Backfill is a separate script and
+            # the Sunday run must never download (T-TRADER-FULL-UNIVERSE-1).
+            if universe_mode() == "capped":
+                self.market_data.update(download_data(tickers))
+            else:
+                self.market_data.update(download_data(tickers, cache_only=True))
         return self.market_data
     
     def _compute_sweep_metrics(self, all_results: list, variants: list) -> dict:
@@ -1560,7 +2570,7 @@ class ResearchLoop:
             "variants_grid": grid_cnt,
         }
     
-    def _append_index_row(self, result: Dict[str, Any]) -> None:
+    def _append_index_row(self, result: dict[str, Any]) -> None:
         """Append a compact summary row to the per-session JSONL index.
 
         Every run (keep, discard, crash) gets one line in the index so the
@@ -1597,6 +2607,15 @@ class ResearchLoop:
             "median_hold_days": tp.get("median_hold_days"),
             "pct_holds_lt_2d": tp.get("pct_holds_lt_2d"),
             "trades_per_year": tp.get("trades_per_year"),
+            # TR-RELIABILITY-CV-1: scalars only (no trades[]). None = skip.
+            "pf_snr_monthly": result.get("pf_snr_monthly"),
+            "pf_snr_quarterly": result.get("pf_snr_quarterly"),
+            "pf_snr_monthly_skip": ((result.get("pf_snr") or {}).get("monthly") or {}).get(
+                "skip_reason"
+            ),
+            "pf_snr_quarterly_skip": ((result.get("pf_snr") or {}).get("quarterly") or {}).get(
+                "skip_reason"
+            ),
             # T-TRADER-WALKFWD-1 / T-TRADER-BOOTSTRAP-1: None when walk_forward
             # wasn't requested for this run (opt-in, see _run_real_backtest) or
             # when there were no trades to bootstrap — visible here rather than
@@ -1608,12 +2627,15 @@ class ResearchLoop:
             "bootstrap_p05_return_pct": result.get("bootstrap_p05_return_pct"),
             "bootstrap_prob_loss": result.get("bootstrap_prob_loss"),
             "bootstrap_median_max_drawdown_pct": result.get("bootstrap_median_max_drawdown_pct"),
+            # T-TRADER-MUTATION-DIVERSITY-1: candidate-diversity rerolls used to
+            # produce this run's params, so a future resume/replay can reproduce them.
+            "reroll_count": result.get("reroll_count", 0),
         }
         index_path = self.output_dir / f"index_{self.session_id}.jsonl"
         with open(index_path, "a") as f:
             f.write(json.dumps(row) + "\n")
 
-    def _save_json_result(self, result: Dict) -> Path:
+    def _save_json_result(self, result: dict) -> Path:
         """Save full result JSON — champion-only writes.
 
         Only "keep" results get a full JSON file written.  All other statuses
@@ -1646,7 +2668,7 @@ class ResearchLoop:
 
         return filepath
     
-    def _save_tsv_result(self, results: List[Dict]) -> Path:
+    def _save_tsv_result(self, results: list[dict]) -> Path:
         """Append results to TSV file."""
         filename = f"backtest_{self.session_id}.tsv"
         filepath = self.output_dir / filename
@@ -1659,6 +2681,7 @@ class ResearchLoop:
             # applicable (walk_forward opt-in not requested, or no trades to
             # bootstrap) rather than silently omitted — see _append_index_row.
             "oos_sharpe", "is_oos_ratio", "bootstrap_p05_return_pct", "bootstrap_prob_loss",
+            "pf_snr_monthly", "pf_snr_quarterly",
         ]
 
         # Check if file exists to determine if we need header
@@ -1686,6 +2709,8 @@ class ResearchLoop:
                     _fmt_opt(result.get("is_oos_ratio")),
                     _fmt_opt(result.get("bootstrap_p05_return_pct")),
                     _fmt_opt(result.get("bootstrap_prob_loss")),
+                    _fmt_opt(result.get("pf_snr_monthly")),
+                    _fmt_opt(result.get("pf_snr_quarterly")),
                 ]
                 f.write("\t".join(row) + "\n")
         
@@ -1693,9 +2718,7 @@ class ResearchLoop:
     
     def _make_serializable(self, obj: Any) -> Any:
         """Convert objects to JSON-serializable format."""
-        if isinstance(obj, pd.Series):
-            return obj.tolist()
-        elif isinstance(obj, np.ndarray):
+        if isinstance(obj, pd.Series) or isinstance(obj, np.ndarray):
             return obj.tolist()
         elif isinstance(obj, np.integer):
             return int(obj)
@@ -1710,14 +2733,10 @@ class ResearchLoop:
         else:
             return obj
     
-    # Hard sanity bound — trade counts above this *were* treated as a
-    # signal-generation bug (2026-05-01: 829-trade capital wipe).  Different
-    # root causes (param explosion vs bounce/churn vs accounting bugs) need
-    # different fixes; a flat cutoff also false-positives multi-name meta books.
-    #
-    # 2026-07-22: ENFORCE_TRADE_COUNT_SANITY default False — observe whether
-    # high trade counts return; if they do, investigate cause (hypersensitivity /
-    # double-count / threshold bounce) rather than re-arming a blunt axe.
+    # Hard sanity bound — fills-per-run, not trades/year. ~200 fills on a 5y
+    # book is only ~40/year and false-positives multi-name meta. Scoring high
+    # end is the TR-ACTIVITY-BELL-1 curve, not this bound. Default stays
+    # False (2026-07-22); do not re-arm it.
     ENFORCE_TRADE_COUNT_SANITY = False
     _HARD_SANITY_TRADE_BOUND = 200
 
@@ -1742,13 +2761,16 @@ class ResearchLoop:
     # the Bollinger-band signal fires.
     _BB_LENGTH_FLOOR = 5
     _BB_STD_FLOOR = 0.5
+    # RSI oversold floor (2026-10-19): below ~10 the MR entry gate only fires
+    # in crashes, producing thin degenerate books (see _mutate_variant note).
+    _RSI_OVERSOLD_FLOOR = 10
     # Keltner Channel floors (T-TRADER-KELTNER-1) — same trade-frequency
     # exposure as bb_length/bb_std above: a too-short EMA or too-tight
     # multiplier makes the band-touch signal fire almost every bar.
     _KELTNER_EMA_PERIOD_FLOOR = 5
     _KELTNER_MULT_FLOOR = 0.5
 
-    def _validate_trade_count(self, result: Dict) -> str:
+    def _validate_trade_count(self, result: dict) -> str:
         """
         Validate trade count is within acceptable bounds.
 
@@ -1787,7 +2809,7 @@ class ResearchLoop:
 
         return ""
 
-    def _validate_params_pre_dispatch(self, variant: Dict[str, Any]) -> str:
+    def _validate_params_pre_dispatch(self, variant: dict[str, Any]) -> str:
         """
         Pure-arithmetic re-check of a variant's final 'changes' dict against the
         same structural floors _mutate_variant enforces (TR-PARAM-BOUNDS-1).
@@ -1876,7 +2898,7 @@ class ResearchLoop:
         return ""
 
     def _determine_status(
-        self, result: Dict, weights: dict[str, float] | None = None
+        self, result: dict, weights: dict[str, float] | None = None
     ) -> str:
         """Determine if result should be kept or discarded based on composite score.
 
@@ -1911,6 +2933,7 @@ class ResearchLoop:
             win_rate=win_rate,
             sortino=result.get("sortino"),
             trades_per_year=(result.get("trade_profile") or {}).get("trades_per_year"),
+            num_trades=num_trades,
         )
         result["composite_score"] = score
 
@@ -1928,31 +2951,76 @@ class ResearchLoop:
         else:
             return "discard"
     
-    def _run_single_iteration(self, variant: Dict, iteration: int) -> Dict:
-        """Run a single backtest iteration."""
-        run_id = f"{variant.get('name', 'unknown')}_{iteration}_{uuid.uuid4().hex[:6]}"
+    def _pre_dispatch_rejection(self, variant: dict, run_id: str) -> dict | None:
+        """Structural floor check (TR-PARAM-BOUNDS-1) as a result dict, or None.
 
-        # Pre-dispatch structural floor check (TR-PARAM-BOUNDS-1) — pure
-        # arithmetic, no backtest.  Rejects the same class of degenerate
-        # params _validate_trade_count would eventually catch, but before a
-        # full backtest is run.  Reuses the "crash" status (rather than a new
-        # "rejected" status) so it participates in the existing crash-count /
-        # ALERT / BT_CRASH aggregation paths unchanged; the "Pre-dispatch
-        # rejection:" error prefix keeps it distinguishable in logs/index rows.
+        Pre-dispatch structural floor check: pure arithmetic, no backtest.
+        Rejects the same class of degenerate params _validate_trade_count would
+        eventually catch, but before a full backtest is run.  Reuses the "crash"
+        status (rather than a new "rejected" status) so it participates in the
+        existing crash-count / ALERT / BT_CRASH aggregation paths unchanged; the
+        "Pre-dispatch rejection:" error prefix keeps it distinguishable in
+        logs/index rows.
+        """
         try:
             self._validate_params_pre_dispatch(variant)
         except AssertionError as e:
-            elapsed = 0.0
-            result = {
+            return {
                 "run_id": run_id,
                 "strategy": variant.get("strategy", ""),
                 "status": "crash",
                 "error": f"Pre-dispatch rejection: {e}",
-                "elapsed_seconds": elapsed,
+                "elapsed_seconds": 0.0,
                 "num_trades": 0,
             }
-            print(f"  → Rejected {run_id} pre-dispatch: {e}")
-            return result
+        return None
+
+    def _finalize_iteration(
+        self, variant: dict, result: dict, completed: bool, elapsed: float
+    ) -> dict:
+        """Turn a raw backtest result into a statused result (parent-side only).
+
+        Shared by the serial path and the process-pool path so the trade-count
+        guard, status decision and console output are identical in both.
+        """
+        if completed:
+            # Validate trade count before determining status
+            try:
+                self._validate_trade_count(result)
+            except AssertionError as e:
+                result["status"] = "crash"
+                result["error"] = str(e)
+                result["elapsed_seconds"] = elapsed
+                print(f"    ✗ {e!s}")
+                return result
+
+            result["status"] = self._determine_status(
+                result, weights=variant.get("changes", {}).get("weights")
+            )
+            result["elapsed_seconds"] = elapsed
+            # Trades is len(trades). The backtest never stores
+            # num_signals_generated, so a missing key must not print as Signals: 0.
+            trade_count = len(result.get("trades", []))
+            params_hash = result.get("params_hash", "unknown")
+            print(
+                f"    ✓ Completed in {elapsed:.1f}s | Sharpe: {result.get('sharpe', 0):.3f} | "
+                f"Trades: {trade_count} | Hash: {params_hash} | Status: {result['status']}"
+            )
+        else:
+            result["status"] = "crash"
+            result["elapsed_seconds"] = elapsed
+            print(f"    ✗ Timeout after {elapsed:.1f}s")
+
+        return result
+
+    def _run_single_iteration(self, variant: dict, iteration: int) -> dict:
+        """Run a single backtest iteration."""
+        run_id = f"{variant.get('name', 'unknown')}_{iteration}_{uuid.uuid4().hex[:6]}"
+
+        rejected = self._pre_dispatch_rejection(variant, run_id)
+        if rejected is not None:
+            print(f"  → Rejected {run_id} pre-dispatch: {rejected['error'][len('Pre-dispatch rejection: '):]}")
+            return rejected
 
         print(f"  → Running {run_id}...")
         start_time = time.time()
@@ -1966,58 +3034,198 @@ class ResearchLoop:
         )
 
         elapsed = time.time() - start_time
+        return self._finalize_iteration(variant, result, completed, elapsed)
 
-        if completed:
-            # Validate trade count before determining status
-            try:
-                self._validate_trade_count(result)
-            except AssertionError as e:
-                result["status"] = "crash"
-                result["error"] = str(e)
-                result["elapsed_seconds"] = elapsed
-                print(f"    ✗ {str(e)}")
-                return result
+    def _parallel_sweep(
+        self,
+        n_tasks: int,
+        build: Any,
+        run_id_for: Any,
+        pre_dispatch: Any,
+        on_result: Any,
+        workers: int,
+    ) -> None:
+        """Run an ordered sweep of backtests through a ProcessPoolExecutor.
 
-            result["status"] = self._determine_status(
-                result, weights=variant.get("changes", {}).get("weights")
+        The sweep is adaptive: what task N mutates from depends on the results
+        of tasks before it (a new in-run champion changes exploit mutations).
+        To stay byte-equivalent to the serial loop, tasks are dispatched
+        speculatively but *consumed strictly in order*:
+
+        - build(pos) -> spec dict ({"variant": ..., ...}) is called in the
+          parent against the parent's current state, both when dispatching
+          ahead and again when position ``pos`` is consumed.
+        - If the two specs differ (an earlier result moved the state this
+          mutation depends on), the speculative backtest is discarded and the
+          position is re-dispatched with the correct spec.  Explore/preserve
+          mutations never depend on that state, so they are never discarded.
+        - Every side effect (counts, result rows, per-day jsonl, champion
+          files, mutation bounds) lives in on_result, which runs in the parent
+          only, in position order.
+
+        Args:
+            n_tasks:      total positions in the sweep.
+            build:        build(pos) -> spec using the parent's current state.
+            run_id_for:   run_id_for(spec, pos) -> unique run id (parent-side).
+            pre_dispatch: pre_dispatch(spec, run_id) -> rejection result or None.
+            on_result:    on_result(pos, spec, run_id, result, completed, elapsed,
+                          rejected) called once per position, in order.
+            workers:      pool size (>= 2; callers keep workers == 1 serial).
+        """
+        from concurrent.futures.process import BrokenProcessPool
+
+        ctx = _bt_mp_context()
+
+        def new_pool() -> ProcessPoolExecutor:
+            return ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=ctx,
+                initializer=_bt_worker_init,
+                initargs=(self.market_data,),
             )
-            result["elapsed_seconds"] = elapsed
-            num_signals = len(result.get("trades", []))
-            params_hash = result.get("params_hash", "unknown")
-            print(f"    ✓ Completed in {elapsed:.1f}s | Sharpe: {result.get('sharpe', 0):.3f} | Trades: {num_signals} | Signals: {result.get('num_signals_generated', 0)} | Hash: {params_hash} | Status: {result['status']}")
-        else:
-            result["status"] = "crash"
-            result["elapsed_seconds"] = elapsed
-            print(f"    ✗ Timeout after {elapsed:.1f}s")
 
-        return result
-    
-    def run(self) -> Dict[str, Any]:
+        pool = new_pool()
+        inflight: dict[int, dict] = {}
+        next_submit = 0
+
+        def dispatch(pos: int, spec: dict) -> dict:
+            run_id = run_id_for(spec, pos)
+            rejection = pre_dispatch(spec, run_id)
+            if rejection is not None:
+                return {"spec": spec, "run_id": run_id, "future": None, "rejection": rejection}
+            future = pool.submit(
+                _bt_worker_run, spec["variant"], run_id, BACKTEST_TIMEOUT_SECONDS
+            )
+            return {"spec": spec, "run_id": run_id, "future": future, "rejection": None}
+
+        try:
+            for pos in range(n_tasks):
+                while next_submit < n_tasks and len(inflight) < workers:
+                    inflight[next_submit] = dispatch(next_submit, build(next_submit))
+                    next_submit += 1
+
+                entry = inflight.pop(pos)
+                spec_now = build(pos)
+                if spec_now != entry["spec"]:
+                    # Earlier in-order results changed the state this mutation
+                    # depends on: the speculative result is stale.
+                    if entry["future"] is not None:
+                        entry["future"].cancel()
+                    _logger.debug("parallel sweep: position %d speculation invalidated; re-dispatching", pos)
+                    entry = dispatch(pos, spec_now)
+
+                if entry["future"] is None:
+                    on_result(pos, entry["spec"], entry["run_id"], entry["rejection"], False, 0.0, True)
+                    continue
+
+                try:
+                    result, completed, elapsed = entry["future"].result()
+                except BrokenProcessPool:
+                    # A worker died (for example a native-code segfault).  Record
+                    # this position as a crash and replace the pool; every other
+                    # in-flight future belongs to the dead pool, so drop them and
+                    # let the top-up loop re-dispatch those positions.
+                    _logger.error(
+                        "backtest worker pool broke at position %d (run_id=%s); rebuilding pool",
+                        pos, entry["run_id"], exc_info=True,
+                    )
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    pool = new_pool()
+                    inflight.clear()
+                    next_submit = pos + 1
+                    result = {
+                        "run_id": entry["run_id"],
+                        "strategy": entry["spec"]["variant"].get("strategy", "unknown"),
+                        "status": "error",
+                        "error": "backtest worker process died",
+                    }
+                    completed, elapsed = False, 0.0
+                except Exception as exc:
+                    _logger.error(
+                        "backtest worker raised at position %d (run_id=%s): %s",
+                        pos, entry["run_id"], exc, exc_info=True,
+                    )
+                    result = {
+                        "run_id": entry["run_id"],
+                        "strategy": entry["spec"]["variant"].get("strategy", "unknown"),
+                        "status": "error",
+                        "error": f"backtest worker failed: {exc}",
+                    }
+                    completed, elapsed = False, 0.0
+                on_result(pos, entry["spec"], entry["run_id"], result, completed, elapsed, False)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def run(self, reseed: bool = False) -> dict[str, Any]:
         """
         Run the autonomous research loop.
-        
+
+        Default (T-TRADER-RUNS-24-1): one sweep seeded from this strategy's own
+        intra champion: 1 preserve + 8 explore + 15 exploit, all mutated from
+        the champion's params. The champion's stored score is the bar while its
+        validity key matches (the preserve slot is then skipped); on a key
+        mismatch the preserve runs first, its fresh score becomes the bar, and
+        the champion file is re-stamped. With no champion file yet the seed
+        variant files are used (bootstrap).
+
+        reseed=True runs the old per-seed schedule (every seed variant file x
+        1 preserve + 5 explore + 10 exploit) on demand. Never used by the
+        Sunday job.
+
         Returns:
             Summary dict with all results and statistics
         """
-        schedule = (
-            ["preserve"] * self._PRESERVE_RUNS
-            + ["explore"] * self._EXPLORE_RUNS
-            + ["exploit"] * self._EXPLOIT_RUNS
-        )
+        champion_seed = None if reseed else self._champion_seed_variant(self.strategy_name)
+        validity_key: dict[str, Any] | None = None
+        stored_bar: float | None = None
+        preserve_first = False  # preserve executed before the sweep (key mismatch)
+        if reseed:
+            mode_label = "reseed (old per-seed schedule)"
+            schedule = (
+                ["preserve"] * self._RESEED_PRESERVE_RUNS
+                + ["explore"] * self._RESEED_EXPLORE_RUNS
+                + ["exploit"] * self._RESEED_EXPLOIT_RUNS
+            )
+        else:
+            full = (
+                ["preserve"] * self._PRESERVE_RUNS
+                + ["explore"] * self._EXPLORE_RUNS
+                + ["exploit"] * self._EXPLOIT_RUNS
+            )
+            if champion_seed is None:
+                mode_label = "bootstrap (no intra champion; seed variant files)"
+                schedule = full
+            elif self.reset_intra:
+                mode_label = "champion-seeded (--reset-intra: stored score ignored)"
+                schedule = full
+            else:
+                validity_key = self._validity_key(self.strategy_name)
+                stored_bar, preserve_first = self._resolve_champion_bar(
+                    self.strategy_name, validity_key
+                )
+                schedule = [m for m in full if m != "preserve"]
+                mode_label = (
+                    "champion-seeded, key mismatch: preserve re-score first"
+                    if preserve_first
+                    else "champion-seeded, key match: stored score is the bar"
+                )
+        n_scheduled = len(schedule) + (self._PRESERVE_RUNS if preserve_first else 0)
 
         print(f"\n{'='*60}")
         print(f"RESEARCH LOOP — Strategy: {self.strategy_name}")
+        print(f"Mode: {mode_label}")
         print(f"Champion Score: {self.champion_score:.3f}")
         print(
-            f"Total Iterations: {len(schedule)}  "
-            f"(preserve={self._PRESERVE_RUNS}, explore={self._EXPLORE_RUNS}, exploit={self._EXPLOIT_RUNS})"
+            f"Total Iterations: {n_scheduled}  "
+            f"(preserve={schedule.count('preserve') + (self._PRESERVE_RUNS if preserve_first else 0)}, "
+            f"explore={schedule.count('explore')}, exploit={schedule.count('exploit')})"
         )
-        if self.runs != len(schedule):
+        if self.runs != n_scheduled:
             print(f"  Note: --runs={self.runs} is ignored by run() — iteration count is fixed by the schedule above.")
         print(f"{'='*60}\n")
 
-        # Load variants
-        variants = self._load_variants()
+        # Load variants: the champion seed (default), or the seed variant files
+        variants = [champion_seed] if champion_seed is not None else self._load_variants()
         print(f"Loaded {len(variants)} variants")
 
         # TR-F6: Extract meta-params (focus_strategy, min_improvement) from variant configs.
@@ -2043,6 +3251,14 @@ class ResearchLoop:
         if min_improvement != 0.0:
             self.champion_threshold = min_improvement
 
+        # Extract candidate_score_threshold from first variant (one value per run)
+        self._active_candidate_threshold = 0.0
+        for v in variants:
+            thr = v.get("changes", {}).get("candidate_score_threshold")
+            if thr is not None:
+                self._active_candidate_threshold = float(thr)
+                break
+
         # Load market data
         self._load_market_data()
         print(f"Loaded {len(self.market_data)} symbols of market data\n")
@@ -2060,49 +3276,133 @@ class ResearchLoop:
         # against it). champion params updated mid-run when a result beats
         # the current intra-strategy best, so exploit mutations home in on
         # the winning region.
-        intra_champion_score = self._load_intra_champion_score()
+        intra_champion_score: float | None
+        if validity_key is None:
+            intra_champion_score = self._load_intra_champion_score()
+        elif preserve_first:
+            intra_champion_score = None  # set from the preserve run below
+        else:
+            intra_champion_score = stored_bar
         champion_params = self._load_intra_champion_params()
-        run_best_score = intra_champion_score
+        # While the bar is unknown (preserve pending) no candidate may anchor
+        # the exploit mutations, so start at +inf.
+        run_best_score = intra_champion_score if intra_champion_score is not None else float("inf")
 
         # Run iterations — mode comes from the fixed schedule built above
         # (preserve first, so the benchmark check runs before the budget is
         # spent on explore/exploit; order otherwise doesn't matter since each
         # mode's mutations are independent of iteration position).
-        for i, mode in enumerate(schedule):
-            print(f"\n--- Iteration {i+1}/{len(schedule)} [{mode}] ---")
+        # Fresh candidate pool for the pairwise diversity guard (per strategy run).
+        self._reset_sweep_candidates()
 
-            for v_idx, variant in enumerate(variants):
-                # Diversity guard: in exploit mode force the first variant per
-                # iteration to use explore (own-changes base) rather than the
-                # shared champion base.  When champion params sit in a
-                # signal-overproducing region this breaks the contagion so at
-                # least one variant each round stays structurally independent.
-                effective_mode = mode
-                if mode == "exploit" and v_idx == 0:
-                    effective_mode = "explore"
+        def _record_result(result: dict, mutated: dict) -> None:
+            """Parent-side bookkeeping for one finished backtest (serial and pooled)."""
+            nonlocal keep_count, discard_count, crash_count
+            nonlocal run_best_score, champion_params
+            # Reroll count feeds the index row (resume/replay needs it).
+            result["reroll_count"] = self._reroll_counts.get(mutated.get("name", ""), 0)
+            self._commit_candidate(mutated)  # in-order commit (propose/commit split)
+            all_results.append(result)
 
-                mutated = self._mutate_variant(variant, i, v_idx, champion_params, effective_mode)
-                result = self._run_single_iteration(mutated, i + 1)
-                all_results.append(result)
+            # Update counts
+            if result["status"] == "keep":
+                keep_count += 1
+            elif result["status"] == "discard":
+                discard_count += 1
+            else:
+                crash_count += 1
 
-                # Update counts
-                if result["status"] == "keep":
-                    keep_count += 1
-                elif result["status"] == "discard":
-                    discard_count += 1
+            # Update in-run champion for exploit mutations
+            result_score = result.get("composite_score") or 0.0
+            if result_score > run_best_score:
+                run_best_score = result_score
+                champion_params = dict(mutated["changes"])
+
+            # Save JSON result (champion-only; others get an index row)
+            json_path = self._save_json_result(result)
+            if result["status"] == "keep":
+                print(f"    Saved: {json_path.name}")
+
+        def _effective_mode(mode: str, v_idx: int) -> str:
+            # Diversity guard: in exploit mode force the first variant per
+            # iteration to use explore (own-changes base) rather than the
+            # shared champion base.  When champion params sit in a
+            # signal-overproducing region this breaks the contagion so at
+            # least one variant each round stays structurally independent.
+            # Skipped when there is a single (champion) seed: every exploit
+            # iteration would otherwise degrade to explore, and there is no
+            # second variant to keep independent anyway.
+            return "explore" if mode == "exploit" and v_idx == 0 and len(variants) > 1 else mode
+
+        # Key mismatch: the champion runs unchanged FIRST, serially, so its
+        # fresh score is the bar before any candidate is judged (a pooled
+        # preserve could finish after candidates and leave them without a bar).
+        if preserve_first:
+            assert validity_key is not None
+            print("\n--- Preserve (champion unchanged; stored score not authoritative) ---")
+            pres_mutated = self._mutate_variant(variants[0], 0, 0, champion_params, "preserve")
+            pres_result = self._run_single_iteration(pres_mutated, 0)
+            _record_result(pres_result, pres_mutated)
+            pres_score = pres_result.get("composite_score")
+            if pres_result.get("status") != "crash" and isinstance(pres_score, (int, float)):
+                intra_champion_score = float(pres_score)
+                run_best_score = intra_champion_score
+                self._restamp_intra_champion(pres_result, validity_key, self.strategy_name)
+            else:
+                _logger.error(
+                    "Preserve run for %s failed (%s); no bar this sweep, no promotion",
+                    self.strategy_name, pres_result.get("error"),
+                )
+
+        bt_workers = get_bt_workers()
+        n_variants = len(variants)
+
+        if bt_workers <= 1 or n_variants == 0:
+            for i, mode in enumerate(schedule):
+                print(f"\n--- Iteration {i+1}/{len(schedule)} [{mode}] ---")
+
+                for v_idx, variant in enumerate(variants):
+                    effective_mode = _effective_mode(mode, v_idx)
+                    mutated = self._mutate_variant(variant, i, v_idx, champion_params, effective_mode)
+                    result = self._run_single_iteration(mutated, i + 1)
+                    _record_result(result, mutated)
+        else:
+            print(f"Backtest workers: {bt_workers} (env {BT_WORKERS_ENV}; 1 = serial)")
+            n_tasks = len(schedule) * n_variants
+
+            def _build(pos: int) -> dict:
+                i, v_idx = divmod(pos, n_variants)
+                mutated = self._mutate_variant(
+                    variants[v_idx], i, v_idx, champion_params,
+                    _effective_mode(schedule[i], v_idx),
+                )
+                return {"variant": mutated}
+
+            def _run_id_for(spec: dict, pos: int) -> str:
+                i = pos // n_variants
+                return f"{spec['variant'].get('name', 'unknown')}_{i + 1}_{uuid.uuid4().hex[:6]}"
+
+            def _pre_dispatch(spec: dict, run_id: str) -> dict | None:
+                return self._pre_dispatch_rejection(spec["variant"], run_id)
+
+            def _on_result(pos, spec, run_id, result, completed, elapsed, rejected) -> None:
+                i, v_idx = divmod(pos, n_variants)
+                if v_idx == 0:
+                    print(f"\n--- Iteration {i+1}/{len(schedule)} [{schedule[i]}] ---")
+                mutated = spec["variant"]
+                if rejected:
+                    print(
+                        f"  → Rejected {run_id} pre-dispatch: "
+                        f"{result['error'][len('Pre-dispatch rejection: '):]}"
+                    )
                 else:
-                    crash_count += 1
+                    print(f"  → Ran {run_id}...")
+                    result = self._finalize_iteration(mutated, result, completed, elapsed)
+                _record_result(result, mutated)
 
-                # Update in-run champion for exploit mutations
-                result_score = result.get("composite_score") or 0.0
-                if result_score > run_best_score:
-                    run_best_score = result_score
-                    champion_params = dict(mutated["changes"])
-
-                # Save JSON result (champion-only; others get an index row)
-                json_path = self._save_json_result(result)
-                if result["status"] == "keep":
-                    print(f"    Saved: {json_path.name}")
+            self._parallel_sweep(
+                n_tasks, _build, _run_id_for, _pre_dispatch, _on_result, bt_workers
+            )
 
         # Restore champion_threshold that may have been overridden by min_improvement (TR-F6)
         self.champion_threshold = saved_threshold
@@ -2129,6 +3429,18 @@ class ResearchLoop:
         discard_count = sum(1 for r in all_results if r["status"] == "discard")
         crash_count = sum(1 for r in all_results if r["status"] == "crash")
 
+        # TR-WALKFWD-SELECTIVE-1: opt-in OOS on the already-ranked keep set
+        # only. Champion-selection below still uses composite_score.
+        if self.walk_forward_keep_n > 0:
+            hist_data = _convert_yfinance_to_backtest_format(self.market_data)
+            n_wf = apply_selective_walk_forward(
+                all_results, hist_data, keep_n=self.walk_forward_keep_n
+            )
+            print(
+                f"Selective walk-forward OOS attached for {n_wf} keep "
+                f"candidate(s) (keep_n={self.walk_forward_keep_n})"
+            )
+
         # Save TSV summary
         tsv_path = self._save_tsv_result(all_results)
         print(f"\n{'='*60}")
@@ -2144,32 +3456,30 @@ class ResearchLoop:
                 f"Best Score: {best.get('composite_score', 0):.4f} "
                 f"(Sharpe={best.get('sharpe', 0):.3f}, run_id: {best.get('run_id')})"
             )
+            for line in format_paper_ranking_lines(rank_paper_results(completed_results)):
+                print(line)
 
             # Intra-strategy champion: this strategy's own best-ever, judged
             # against its own history (fair comparison — same parameter keys, same scale).
             best_score = best.get("composite_score", 0)
-            found_new_intra_champion = best_score > intra_champion_score
+            found_new_intra_champion = (
+                intra_champion_score is not None and best_score > intra_champion_score
+            )
+            if intra_champion_score is None:
+                print(
+                    f"[VALIDITY] {self.strategy_name}: no bar (preserve failed); "
+                    f"champion left unchanged this sweep."
+                )
             if found_new_intra_champion:
+                assert intra_champion_score is not None
                 print(
                     f"New intra-strategy champion for {self.strategy_name}! Score "
                     f"{best_score:.4f} > {intra_champion_score:.4f}"
                 )
                 self._update_intra_champion(best)
-
-                # Inter-strategy promotion: one strategy live at a time, same as
-                # before — promote only if this also beats whichever strategy is
-                # currently live (self.champion_score, from the inter-strategy file).
-                if best_score > self.champion_score:
-                    print(
-                        f"New inter-strategy (live) champion! {self.strategy_name} score "
-                        f"{best_score:.4f} > current live score {self.champion_score:.4f}"
-                    )
-                    self._update_champion(best)
-                else:
-                    print(
-                        f"Intra-strategy improvement only — {best_score:.4f} does not beat "
-                        f"current live score {self.champion_score:.4f}; not promoted."
-                    )
+                # Which champion is live is decided afterwards by the election
+                # (elect_live_champion), not by a per-run comparison against the
+                # incumbent.
 
             # Adaptive mutation bounds: shrink when we found a champion (refine),
             # grow when we didn't (escape local optima). Based on INTRA-strategy
@@ -2184,7 +3494,9 @@ class ResearchLoop:
         summary = {
             "session_id": self.session_id,
             "strategy": self.strategy_name,
-            "total_runs": len(schedule),
+            "total_runs": n_scheduled,
+            "reseed": bool(reseed),
+            "preserve_first": preserve_first,
             "variants_tested": len(variants),
             "variant_sources": {"json": metrics["variants_json"], "grid": metrics["variants_grid"]},
             "timing": metrics,
@@ -2207,7 +3519,7 @@ class ResearchLoop:
 
         return summary
     
-    def _load_variants_for_family(self, family: str) -> List[Dict]:
+    def _load_variants_for_family(self, family: str) -> list[dict]:
         """Return variants belonging to *family* ("momentum" or "mean_reversion").
 
         Temporarily swaps self.strategy_name so the existing _load_variants()
@@ -2223,10 +3535,10 @@ class ResearchLoop:
     def _run_backtest_for_symbol(
         self,
         symbol: str,
-        symbol_data: Dict,
-        variant: Dict,
+        symbol_data: dict,
+        variant: dict,
         iteration: int,
-    ) -> Dict:
+    ) -> dict:
         """Run a single backtest for one symbol using one variant config.
 
         Builds a market_data dict containing only *symbol* so the backtest is
@@ -2265,11 +3577,11 @@ class ResearchLoop:
 
     def _run_backtest_for_portfolio(
         self,
-        portfolio_data: Dict[str, Any],
-        variant: Dict[str, Any],
+        portfolio_data: dict[str, Any],
+        variant: dict[str, Any],
         iteration: int,
         family: str,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Run a single backtest across the full portfolio for one variant config.
 
         Passes all symbols in *portfolio_data* to Backtester.run() in one call so
@@ -2297,6 +3609,25 @@ class ResearchLoop:
         )
 
         elapsed = time.time() - start_time
+        return self._finalize_portfolio_result(
+            portfolio_data, variant, family, result, completed, elapsed
+        )
+
+    def _finalize_portfolio_result(
+        self,
+        portfolio_data: dict[str, Any],
+        variant: dict[str, Any],
+        family: str,
+        result: dict[str, Any],
+        completed: bool,
+        elapsed: float,
+    ) -> dict[str, Any]:
+        """Parent-side post-processing of a raw portfolio backtest result.
+
+        Shared by _run_backtest_for_portfolio (serial) and the process-pool
+        path in run_meta so symbols tagging, trade-count guard, status and
+        per-symbol scores are identical in both.
+        """
         # Tag the result with the set of symbols so logs remain auditable.
         symbols_list = list(portfolio_data.keys())
         result["symbols"] = symbols_list
@@ -2343,7 +3674,7 @@ class ResearchLoop:
 
         return result
 
-    def run_per_candidate(self) -> Dict[str, Any]:
+    def run_per_candidate(self) -> dict[str, Any]:
         """
         Per-candidate strategy-family sweep.
 
@@ -2416,8 +3747,8 @@ class ResearchLoop:
         # Build a per-family portfolio dict so each Backtester.run() call
         # receives all instruments routed to that family in one shot.
         # An instrument with no data is silently excluded (same guard as before).
-        momentum_portfolio: Dict = {}
-        mean_rev_portfolio: Dict = {}
+        momentum_portfolio: dict = {}
+        mean_rev_portfolio: dict = {}
         for symbol, regime in regimes.items():
             symbol_data = self.market_data.get(symbol)
             if symbol_data is None or (hasattr(symbol_data, "empty") and symbol_data.empty):
@@ -2435,7 +3766,7 @@ class ResearchLoop:
         )
 
         # ── 5. Run backtests — one full-portfolio call per variant ────────
-        all_results: List[Dict] = []
+        all_results: list[dict] = []
         keep_count = discard_count = crash_count = 0
 
         # Evolutionary search state shared across both families
@@ -2455,6 +3786,7 @@ class ResearchLoop:
                 continue
 
             print(f"\n── Family: {family} ({len(portfolio_data)} symbols) ──")
+            self._reset_sweep_candidates()
 
             for i, mode in enumerate(schedule):
                 for v_idx, variant in enumerate(variants):
@@ -2469,6 +3801,8 @@ class ResearchLoop:
                     result = self._run_backtest_for_portfolio(
                         portfolio_data, mutated, i + 1, family
                     )
+                    result["reroll_count"] = self._reroll_counts.get(mutated.get("name", ""), 0)
+                    self._commit_candidate(mutated)  # in-order commit (propose/commit split)
                     all_results.append(result)
 
                     if result["status"] == "keep":
@@ -2521,6 +3855,8 @@ class ResearchLoop:
                 f"symbols=[{symbols_str}]  "
                 f"run_id={best.get('run_id', '?')}"
             )
+            for line in format_paper_ranking_lines(rank_paper_results(completed)):
+                print(line)
             if best.get("composite_score", 0) > self.champion_score:
                 print(
                     f"New champion! Score {best.get('composite_score', 0):.4f} "
@@ -2562,7 +3898,7 @@ class ResearchLoop:
 
         return summary
 
-    def _build_champion_payload(self, result: Dict) -> Dict:
+    def _build_champion_payload(self, result: dict) -> dict:
         """Build the champion JSON payload from a run result. Shared by the
         live (global) and local (per-strategy) champion writers."""
         variant_cfg = result.get("variant_config") or {}
@@ -2573,7 +3909,7 @@ class ResearchLoop:
 
         # Leaf params: for meta champions store empty changes; for leaf keep changes.
         if result.get("strategy") == "meta" and meta_cfg is not None:
-            params_payload: Dict = {}
+            params_payload: dict = {}
         else:
             params_payload = variant_cfg.get("changes", {}) or {}
 
@@ -2595,12 +3931,18 @@ class ResearchLoop:
                 max_drawdown_pct=result.get("max_drawdown", 0.0),
                 profit_factor=result.get("profit_factor", 0.0),
                 trades_per_year=(result.get("trade_profile") or {}).get("trades_per_year"),
+                num_trades=result.get("num_trades"),
             ),
             # per_symbol_scores: analysis breakdown from _compute_per_symbol_scores (TR-1).
             # Empty dict for champions promoted from the single-stock path (run()).
             "per_symbol_scores": result.get("per_symbol_scores", {}),
             "run_id": result.get("run_id"),
-            "last_updated": datetime.now().isoformat()
+            "last_updated": datetime.now().isoformat(),
+            "champion_generation": result.get("champion_generation")
+            or _code_generation(result.get("strategy")),
+            "champion_serial": result.get("champion_serial") or 1,
+            "champion_id": result.get("champion_id")
+            or f"{result.get('strategy')}.{_code_generation(result.get('strategy'))}.{result.get('champion_serial') or 1}",
         }
         # TR-4: persist full meta genome when present
         if meta_cfg is not None:
@@ -2610,7 +3952,7 @@ class ResearchLoop:
 
         return champion_data
 
-    def _intra_champion_file(self, strategy: Optional[str] = None) -> Path:
+    def _intra_champion_file(self, strategy: str | None = None) -> Path:
         """Intra-strategy champion file — current_champion_{strategy}.json.
 
         Each strategy family (mean_reversion, momentum, meta) is compared and
@@ -2629,23 +3971,38 @@ class ResearchLoop:
         """
         return self.output_dir / f"current_champion_{strategy or self.strategy_name}.json"
 
-    def _load_intra_champion_score(self, strategy: Optional[str] = None) -> float:
+    def _load_intra_champion_score(self, strategy: str | None = None) -> float:
         """Load a strategy's own intra-strategy champion score (see _intra_champion_file)."""
-        intra_file = self._intra_champion_file(strategy)
+        family = strategy or self.strategy_name
+        intra_file = self._intra_champion_file(family)
         if intra_file.exists():
             try:
                 with open(intra_file) as f:
                     data = json.load(f)
-                return data.get("composite_score") or data.get("portfolio_sharpe") or 1.0
+                score = data.get("composite_score") or data.get("portfolio_sharpe") or 1.0
+                if self.reset_intra:
+                    print(
+                        f"[CHAMP-GEN] --reset-intra: ignoring stored {family} "
+                        f"score {float(score):.4f} at {intra_file}"
+                    )
+                    return 0.0
+                if not _generations_match(data, family):
+                    print(
+                        f"[CHAMP-GEN] {family} intra champion_generation="
+                        f"{_stored_generation(data)} code={_code_generation(family)} "
+                        f"— stored score {float(score):.4f} ignored (incomparable)."
+                    )
+                    return 0.0
+                return score
             except Exception:
                 _logger.error(
                     "Failed to load intra-strategy champion score from %s — using default 1.0",
                     intra_file,
                     exc_info=True,
                 )
-        return 1.0
+        return 1.0 if not self.reset_intra else 0.0
 
-    def _load_intra_champion_params(self, strategy: Optional[str] = None) -> Optional[Dict]:
+    def _load_intra_champion_params(self, strategy: str | None = None) -> dict | None:
         """Load a strategy's own intra-strategy champion params, for exploit-mode
         mutation. Leaf strategies only — meta's genome lives under 'meta_config',
         not 'params'; see _load_champion_meta_config."""
@@ -2659,14 +4016,229 @@ class ResearchLoop:
                 pass
         return None
 
-    def _update_intra_champion(self, result: Dict, strategy: Optional[str] = None) -> None:
+    # ── Validity key (T-TRADER-RUNS-24-1) ────────────────────────────────
+
+    def _screened_ticker_list(self) -> list[str]:
+        """The screened symbol list (growth + stable, deduped, stable order).
+
+        Same source and fallback policy as _load_market_data: the screener +
+        trend JSON universe, else the GROWTH/STABLE constants.
+        """
+        try:
+            growth, stable = load_screened_tickers()
+            print(
+                f"  Universe from screener/trend: "
+                f"{len(growth)} growth + {len(stable)} stable"
+            )
+        except Exception:
+            _logger.error(
+                "load_screened_tickers failed — using GROWTH/STABLE constants",
+                exc_info=True,
+            )
+            growth, stable = list(GROWTH_TICKERS), list(STABLE_TICKERS)
+        return list(dict.fromkeys([*growth, *stable]))
+
+    def _universe_fingerprint(self) -> str:
+        """Hash of the known universe: the sorted screened symbol list.
+
+        The growing downloaded data window does NOT feed this; only the set of
+        symbols does. A different set means the champion is untested against
+        part of the current universe.
+        """
+        tickers = sorted(set(self._screened_ticker_list()))
+        return hashlib.sha256("\n".join(tickers).encode()).hexdigest()[:16]
+
+    @staticmethod
+    def _strategy_code_hash(family: str) -> str:
+        """Hash of the strategy's own code file(s) under strategies/."""
+        files = _STRATEGY_CODE_FILES.get(canonical_family(family), ())
+        strategies_dir = Path(__file__).resolve().parent / "strategies"
+        digest = hashlib.sha256()
+        for name in files:
+            digest.update(name.encode())
+            try:
+                digest.update((strategies_dir / name).read_bytes())
+            except OSError:
+                _logger.error(
+                    "Strategy code file %s unreadable for validity key", name,
+                    exc_info=True,
+                )
+                digest.update(b"<unreadable>")
+        return digest.hexdigest()[:16]
+
+    def _validity_key(self, family: str) -> dict[str, Any]:
+        """Current validity key for a family's champion score.
+
+        scoring-function version + hash of the strategy's own code + fingerprint
+        of the known universe. A stored score is authoritative only while all
+        three equal the values stamped on the champion file.
+        """
+        return {
+            "scoring_version": SCORING_VERSION,
+            "code_hash": self._strategy_code_hash(family),
+            "universe": self._universe_fingerprint(),
+        }
+
+    def _read_intra_champion(self, family: str) -> dict | None:
+        """Parsed intra champion file, or None when absent/unreadable/not a dict."""
+        intra_file = self._intra_champion_file(family)
+        if not intra_file.exists():
+            return None
+        try:
+            data = json.loads(intra_file.read_text())
+        except Exception:
+            _logger.error("Failed to read intra champion %s", intra_file, exc_info=True)
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _resolve_champion_bar(self, family: str, key: dict[str, Any]) -> tuple[float | None, bool]:
+        """Decide the bar a candidate must beat, keyed on champion validity.
+
+        Returns (stored_bar, needs_preserve):
+          * key matches (and champion_generation matches): (stored score, False).
+            The stored score is authoritative; no preserve run is needed.
+          * key missing/different (scorer changed, strategy code changed, or the
+            known universe changed; legacy unstamped files land here too):
+            (None, True). The caller runs the champion unchanged as the
+            preserve run FIRST; its fresh same-sweep score becomes the bar and
+            the file is re-stamped via _restamp_intra_champion.
+        """
+        data = self._read_intra_champion(family)
+        if data is None:
+            return None, True
+        if data.get("validity_key") == key and _generations_match(data, family):
+            score = data.get("composite_score") or data.get("portfolio_sharpe") or 1.0
+            return float(score), False
+        stored = data.get("validity_key")
+        if not isinstance(stored, dict):
+            reason = "no validity key on file (legacy champion)"
+        else:
+            changed = [k for k in key if stored.get(k) != key[k]]
+            reason = f"changed: {', '.join(changed) or 'champion_generation'}"
+        print(
+            f"[VALIDITY] {family} stored score is not authoritative ({reason}); "
+            f"champion runs as the preserve and its fresh score becomes the bar."
+        )
+        return None, True
+
+    def _restamp_intra_champion(
+        self, result: dict, key: dict[str, Any], strategy: str | None = None
+    ) -> None:
+        """Overwrite the intra champion's score with a fresh preserve re-score.
+
+        Same params (the preserve run is the champion unchanged), new score and
+        new validity key. champion_id/serial are kept when the generation still
+        matches, because a re-score is not an evolved-knobs promotion. The
+        outgoing file is archived first so the old score stays auditable.
+        """
+        family = strategy or self.strategy_name
+        intra_file = self._intra_champion_file(family)
+        previous = self._read_intra_champion(family)
+        if previous is not None:
+            self._archive_champion_snapshot(previous)
+        result = dict(result)
+        result["strategy"] = result.get("strategy") or family
+        if previous is not None and _generations_match(previous, family):
+            x = _code_generation(family)
+            y = _stored_serial(previous) or 1
+            cid = previous.get("champion_id") or _champion_id(family, x, y)
+        else:
+            x, y, cid = _assign_stamp(previous, family)
+        result["champion_generation"] = x
+        result["champion_serial"] = y
+        result["champion_id"] = cid
+        champion_data = self._build_champion_payload(result)
+        champion_data["validity_key"] = key
+        with open(intra_file, "w") as f:
+            json.dump(champion_data, f, indent=2)
+        old_score = previous.get("composite_score") if previous else None
+        print(
+            f"Intra-strategy champion re-scored ({cid}): "
+            f"{old_score} -> {champion_data.get('composite_score')}; validity key re-stamped."
+        )
+        try:
+            emit_event(
+                "INTRA_CHAMPION_RESCORED",
+                job="research_loop",
+                severity="INFO",
+                message=f"intra-strategy champion re-scored for {family}",
+                run_id=champion_data.get("run_id"),
+                metrics={
+                    "strategy": family,
+                    "champion_id": cid,
+                    "old_score": old_score,
+                    "composite_score": champion_data.get("composite_score"),
+                },
+            )
+        except Exception:
+            _logger.error("INTRA_CHAMPION_RESCORED event emit failed", exc_info=True)
+
+    def _champion_seed_variant(self, family: str) -> dict | None:
+        """Synthetic variant built from the intra champion's own params.
+
+        The single seed of the 24-run sweep. None when there is no champion
+        file with params (bootstrap: the caller falls back to the seed files).
+        """
+        params = self._load_intra_champion_params(family)
+        if not params:
+            return None
+        return {
+            "name": f"{family}_champion",
+            "strategy": family,
+            "changes": dict(params),
+            "description": f"Intra champion of {family}, the seed for the 24-run sweep.",
+            "_source_file": str(self._intra_champion_file(family)),
+        }
+
+    def _archive_champion_snapshot(self, champion: dict) -> None:
+        """Copy an outgoing intra champion into results/champion_archive/family.x.y.json."""
+        archive_dir = self.output_dir / "champion_archive"
+        try:
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            dest = archive_dir / _archive_filename(champion)
+            dest.write_text(json.dumps(champion, indent=2, default=str))
+            family = str(champion.get("strategy") or "unknown")
+            index = archive_dir / f"{_family_label(family)}.jsonl"
+            row = {
+                "champion_id": champion.get("champion_id") or dest.stem,
+                "champion_generation": champion.get("champion_generation"),
+                "champion_serial": champion.get("champion_serial"),
+                "composite_score": champion.get("composite_score"),
+                "run_id": champion.get("run_id"),
+                "last_updated": champion.get("last_updated"),
+            }
+            with index.open("a") as fh:
+                fh.write(json.dumps(row, default=str) + "\n")
+        except Exception:
+            _logger.error("Failed to archive champion snapshot", exc_info=True)
+
+    def _update_intra_champion(self, result: dict, strategy: str | None = None) -> None:
         """Write a strategy's own intra-strategy champion file (self-improvement,
         not necessarily promoted to the inter-strategy live file — see run()/run_meta())."""
-        intra_file = self._intra_champion_file(strategy)
+        family = strategy or self.strategy_name
+        intra_file = self._intra_champion_file(family)
+        previous = None
+        if intra_file.exists():
+            try:
+                previous = json.loads(intra_file.read_text())
+            except Exception:
+                previous = None
+            if isinstance(previous, dict):
+                self._archive_champion_snapshot(previous)
+        x, y, cid = _assign_stamp(previous if isinstance(previous, dict) else None, family)
+        result = dict(result)
+        result["strategy"] = result.get("strategy") or family
+        result["champion_generation"] = x
+        result["champion_serial"] = y
+        result["champion_id"] = cid
         champion_data = self._build_champion_payload(result)
+        # Stamp the validity key this score was produced under (see _validity_key).
+        champion_data["validity_key"] = self._validity_key(family)
         with open(intra_file, 'w') as f:
             json.dump(champion_data, f, indent=2)
-        print(f"Intra-strategy champion updated ({champion_data.get('strategy')}): {intra_file}")
+        print(
+            f"Intra-strategy champion updated ({champion_data.get('champion_id')}): {intra_file}"
+        )
         try:
             emit_event(
                 "INTRA_CHAMPION_OK",
@@ -2676,17 +4248,17 @@ class ResearchLoop:
                 run_id=champion_data.get("run_id"),
                 metrics={
                     "strategy": champion_data.get("strategy"),
+                    "champion_id": champion_data.get("champion_id"),
                     "composite_score": champion_data.get("composite_score"),
                 },
             )
         except Exception:
             pass
 
-    def _update_champion(self, result: Dict):
+    def _update_champion(self, result: dict):
         """Update the inter-strategy (live) champion file (current_champion.json)
-        — the one live_executor.py reads. Called for real promotions only; see
-        run()/run_meta() for the intra-vs-inter comparison that decides whether
-        to call this."""
+        — the one live_executor.py reads. Not called by run()/run_meta() any
+        more; live promotion goes through elect_live_champion()."""
         champion_file = self.output_dir / "current_champion.json"
         champion_data = self._build_champion_payload(result)
 
@@ -2695,40 +4267,9 @@ class ResearchLoop:
 
         print(f"Champion updated: {champion_file}")
 
-        # Ops event + sparse HMAC lifecycle seal
-        try:
-            emit_event(
-                "PROMOTE_OK",
-                job="research_loop",
-                severity="INFO",
-                message=f"champion promoted {champion_data.get('version')}",
-                champion=champion_data.get("version"),
-                run_id=champion_data.get("run_id"),
-                metrics={
-                    "strategy": champion_data.get("strategy"),
-                    "composite_score": champion_data.get("composite_score"),
-                    "sharpe": champion_data.get("sharpe"),
-                },
-            )
-        except Exception:
-            pass
-        try:
-            from security.lifecycle import try_append_lifecycle
-            try_append_lifecycle(
-                "STRATEGY_PROMOTED",
-                {
-                    "version": champion_data.get("version"),
-                    "strategy": champion_data.get("strategy"),
-                    "run_id": champion_data.get("run_id"),
-                    "composite_score": champion_data.get("composite_score"),
-                    "sharpe": champion_data.get("sharpe"),
-                },
-                job="research_loop",
-            )
-        except Exception:
-            pass
+        _emit_live_promotion(champion_data)
 
-    def _print_structured_summary(self, summary: Dict[str, Any]):
+    def _print_structured_summary(self, summary: dict[str, Any]):
         """
         Print a structured summary with key metrics for cron log hygiene.
 
@@ -2833,7 +4374,7 @@ class ResearchLoop:
 
         print(f"{'='*60}\n")
 
-    def _log_to_wiki(self, summary: Dict[str, Any]):
+    def _log_to_wiki(self, summary: dict[str, Any]):
         """
         Prepend a summary line to the project activity log after sweep completes
         (logs/activity.md — newest-first). Kept name for test compatibility.
@@ -3005,6 +4546,7 @@ Examples:
   python research_loop.py --strategy mean_reversion --runs 10
   python research_loop.py --strategy momentum --runs 5
   python research_loop.py --strategy mean_reversion --runs 3  # Quick test
+  python research_loop.py --strategy momentum --reseed        # old per-seed schedule
         """
     )
     
@@ -3043,6 +4585,18 @@ Examples:
     )
 
     parser.add_argument(
+        "--walk-forward-keep-n",
+        type=int,
+        default=0,
+        dest="walk_forward_keep_n",
+        help=(
+            "After the sweep, run walk-forward OOS on the top-N keep "
+            "candidates (0=off, the live default). Does not enable "
+            "walk-forward on every backtest."
+        ),
+    )
+
+    parser.add_argument(
         "--per-candidate",
         action="store_true",
         dest="per_candidate",
@@ -3054,12 +4608,58 @@ Examples:
     )
 
     parser.add_argument(
+        "--reset-intra",
+        action="store_true",
+        dest="reset_intra",
+        help=(
+            "Ignore stored intra-champion scores for this run (treat as 0). "
+            "Also WALDO_TRADER_RESET_INTRA=1. Use after a sizer/scoring contract "
+            "change if you do not want to wait for champion_generation mismatch."
+        ),
+    )
+    parser.add_argument(
+        "--promote-only",
+        type=str,
+        default=None,
+        dest="promote_only",
+        help=(
+            "Only this family may write current_champion.json (live). Intra "
+            "files still update. Also WALDO_TRADER_PROMOTE_ONLY. Example: meta"
+        ),
+    )
+
+    parser.add_argument(
+        "--reseed",
+        action="store_true",
+        dest="reseed",
+        help=(
+            "Run the old per-seed schedule on demand: every seed variant file in "
+            "strategies/variants/ x (1 preserve + 5 explore + 10 exploit), instead "
+            "of the single 24-run sweep seeded from the intra champion. Leaf "
+            "strategies only (--meta already seeds from its own champion genome). "
+            "Never used by the Sunday job."
+        ),
+    )
+
+    parser.add_argument(
         "--meta",
         action="store_true",
         dest="meta",
         help=(
             "TR-4 meta-config evolution: mutate MetaStrategy knobs (C·σ gate, "
             "confidence floor, size scale, …) and score full-portfolio composite."
+        )
+    )
+
+    parser.add_argument(
+        "--elect",
+        action="store_true",
+        dest="elect",
+        help=(
+            "Run the live-champion election and exit: pick the highest-scoring "
+            "intra champion (current_champion_{family}.json, matching "
+            "champion_generation) and write current_champion.json if it changed. "
+            "Honours --output-dir and --promote-only."
         )
     )
 
@@ -3080,6 +4680,21 @@ Examples:
     if args.install_cron:
         return _install_cron()
 
+    # --elect: run the live-champion election and exit (no backtests)
+    if args.elect:
+        outcome = elect_live_champion(
+            results_dir=args.output_dir, promote_only=args.promote_only
+        )
+        winner = outcome["winner"]
+        print(
+            f"Election: {'promoted' if outcome['promoted'] else 'no change'}"
+            f" (winner: {winner['family'] + ' ' + str(winner['run_id']) if winner else 'none'})"
+        )
+        return 0
+
+    if args.reseed and (args.meta or args.per_candidate):
+        print("Note: --reseed applies to the leaf-strategy sweep only; ignored with --meta/--per-candidate.")
+
     # Quick mode adjustments
     runs = 3 if args.quick else args.runs
 
@@ -3088,7 +4703,10 @@ Examples:
         strategy_name=args.strategy,
         runs=runs,
         max_runs=args.max_runs,
-        output_dir=args.output_dir
+        output_dir=args.output_dir,
+        walk_forward_keep_n=args.walk_forward_keep_n,
+        reset_intra=args.reset_intra or None,
+        promote_only=args.promote_only,
     )
 
     try:
@@ -3097,7 +4715,7 @@ Examples:
         elif args.per_candidate:
             summary = loop.run_per_candidate()
         else:
-            summary = loop.run()
+            summary = loop.run(reseed=args.reseed)
 
         print("\nFinal Summary:")
         print(f"  Strategy: {summary['strategy']}")

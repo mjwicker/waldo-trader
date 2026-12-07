@@ -2,7 +2,7 @@
 
 How to watch the plant — events, heartbeats, activity, and when to dig into cron stdout.
 
-Ops traffic stays **inside this project**. `Wiki/log.md` is for agent/dev work only.
+Ops traffic stays **inside this project**. the maintainer wiki log (private, not in this repo) is for agent/dev work only.
 
 ---
 
@@ -89,10 +89,10 @@ WARN events in this spine) shouldn't get a blanket "WARN notifies" rule.
 | Broker | `BROKER_AUTH_FAIL`, `BROKER_TIMEOUT`, `BROKER_API_ERROR`, `BROKER_ORDER_OK`, `BROKER_ORDER_REJECT` | `BROKER_AUTH_FAIL`: HARD (Gate 4) · `TIMEOUT`/`API_ERROR`/`ORDER_REJECT`: SOFT · `ORDER_OK`: ignored |
 | Executor | `EXEC_NO_CHAMPION`, `EXEC_ZERO_SIGNALS`, `EXEC_ORPHAN`, `EXEC_PRUNE`, `EXEC_PHASE_SUMMARY` | `PHASE_SUMMARY`: ignored · rest: SOFT |
 | Data | `DATA_STALE`, `DATA_EMPTY_BARS`, `UNIVERSE_SIZE`, `MARKET_DATA_FAIL`, `MARKET_DATA_RETRY`, `MARKET_DATA_STALE_FALLBACK` | `DATA_STALE`/`DATA_EMPTY_BARS`/`MARKET_DATA_FAIL`: SOFT · `UNIVERSE_SIZE`/`MARKET_DATA_RETRY`/`STALE_FALLBACK`: ignored (retry-in-progress / informational) |
-| Doctor (soft) | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION`, `SOFT_POSITION_DRAWDOWN` | SOFT (`SOFT_HIGH_CRASH_RATE` confirmed via Gate 4's own `_GATE4_ALERT_CODES`; rest follow the same "soft" naming intent) |
+| Doctor (soft) | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION`, `SOFT_POSITION_DRAWDOWN`, `SOFT_JOB_UNFINISHED` | SOFT (`SOFT_HIGH_CRASH_RATE` confirmed via Gate 4's own `_GATE4_ALERT_CODES`; rest follow the same "soft" naming intent; `SOFT_JOB_UNFINISHED` is the unfinished-research alarm, emitted by health_check at severity WARN) |
 | Backtest / research | `BT_RUN_END`, `BT_CRASH`, `BT_DEGENERATE`, `BT_TIMEOUT`, `SWEEP_SUMMARY`, `PROMOTE_OK`, `PROMOTE_SKIP` | `BT_CRASH`/`BT_DEGENERATE`/`BT_TIMEOUT`: SOFT (expected during exploratory sweeps — do not wire to urgent) · rest: ignored |
 | Control | `PREFLIGHT_OK`, `PREFLIGHT_FAIL`, `CRON_MISSED`, `SYNC_CONFLICT` | `PREFLIGHT_FAIL`: SOFT (Gate 4) · `CRON_MISSED`/`SYNC_CONFLICT`: SOFT · `PREFLIGHT_OK`: ignored |
-| Soft fail | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION` | SOFT (same codes as Doctor row above) |
+| Soft fail | `SOFT_ZERO_SIGNAL_STREAK`, `SOFT_HIGH_CRASH_RATE`, `SOFT_STALE_CHAMPION`, `SOFT_JOB_UNFINISHED` | SOFT (same codes as Doctor row above) |
 
 Unknown codes still write (one-time console warning). Prefer extending this table deliberately.
 
@@ -171,12 +171,12 @@ Findings emit as **WARN** severity (job=`health_check`) so gate4 does not latch 
 
 Flywheel: weekly ops brief, RCM failure-mode sheet, `/logs` skill cliffs, optional Command Center.
 
-**Concept doc:** `Wiki/projects/waldo-trader/observability-phase3-concept.md`
+**Concept doc:** kept in the maintainer wiki (private, not in this repo).
 
 Suggested slices when greenlit: **3a** rollup CLI → **3b** `/logs` skill → **3c** RCM sheet → **3d** Command Center (optional).
 
 **Cross-project model (resume / audit other repos):**  
-`Wiki/concepts/logging-and-observability.md`
+Documented in the maintainer wiki (private, not in this repo).
 
 ---
 
@@ -187,4 +187,4 @@ Suggested slices when greenlit: **3a** rollup CLI → **3b** `/logs` skill → *
 - `scripts/health_check.py` — Phase 2 doctor
 - `TRADE_LOGGING.md` — trade record schema
 - Wiki changelog: observability entries
-- `Wiki/concepts/logging-and-observability.md` — multi-project audit playbook
+- Maintainer wiki (private, not in this repo): multi-project audit playbook
