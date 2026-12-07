@@ -140,7 +140,7 @@ class TestInstallCronIdempotent:
 # Contract 3: run_loop_cron.sh skips when lock file is present
 # =====================================================================
 
-SCRIPT_PATH = Path("/home/michaelwicker/Documents/Waldo/WaldoTrader/run_loop_cron.sh")
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "run_loop_cron.sh"
 
 
 @pytest.mark.skipif(

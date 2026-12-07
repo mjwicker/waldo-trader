@@ -29,8 +29,12 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] === WaldoTrader autoresearch loop START ===
 
 cd "$REPO_DIR"
 
+# Find uv on PATH (cron has a minimal PATH), falling back to the default user install location.
+UV_BIN="$(command -v uv || true)"
+[ -n "$UV_BIN" ] || UV_BIN="$HOME/.local/bin/uv"
+
 # uv run resolves the project venv automatically
-/home/michaelwicker/.local/bin/uv run python research_loop.py --per-candidate --runs 3 \
+"$UV_BIN" run python research_loop.py --per-candidate --runs 3 \
     >> "$LOG_FILE" 2>&1
 
 EXIT_CODE=$?

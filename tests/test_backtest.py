@@ -547,7 +547,7 @@ def test_variant_parameter_v3_volatility_adj_not_skipped():
     import os
 
     # Build path to parameter_v3_volatility_adj.json
-    variant_dir = "/home/michaelwicker/Documents/Waldo/WaldoTrader/strategies/variants"
+    variant_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "strategies", "variants")
     variant_file = os.path.join(variant_dir, "parameter_v3_volatility_adj.json")
 
     # Only run if the variant file exists
