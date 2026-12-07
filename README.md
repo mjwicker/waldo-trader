@@ -3,7 +3,7 @@
 **A paper-trading research sandbox** that evolves algorithmic strategies against portfolio-level scores.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.5.56-purple)](#)
+[![Version](https://img.shields.io/badge/Version-0.5.57-purple)](#)
 
 > **Research prototype · paper trading only.**
 > Algorithmic trading can help and can lose money. Nothing here guarantees results. **You** are responsible for any use of these tools. This is not a live broker product, not financial advice, and not production trading software. Never commit real API keys. Use Alpaca **paper** credentials only (`config/alpaca.json` is gitignored). Do not send live orders. Do not advertise live.
@@ -16,7 +16,7 @@ The paper-only console (`python3 paper_app.py`, the entry point for the Windows 
 
 ## Status
 
-Local code is **v0.5.56** (November 2026).
+Local code is **v0.5.57** (November 2026).
 
 **What works today (in the local tree):**
 

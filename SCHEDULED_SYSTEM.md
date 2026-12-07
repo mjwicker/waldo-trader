@@ -68,7 +68,7 @@ never uses it. With no champion file yet, the seed files bootstrap the first swe
 ## Directory Structure
 
 ```
-ai-trading-sandbox/
+WaldoTrader/
 ├── scheduled_research.py          # Main orchestrator (cron entry point)
 ├── state_reader.py                # Reads Alpaca + log data
 ├── coding_agent.py                # Implements code from instructions
@@ -101,7 +101,7 @@ ai-trading-sandbox/
 
 ### Manual Test Run
 ```bash
-cd ~/Documents/Waldo/WaldoInc/Research/ai-trading-sandbox
+cd /path/to/WaldoTrader
 python3 scheduled_research.py
 ```
 
